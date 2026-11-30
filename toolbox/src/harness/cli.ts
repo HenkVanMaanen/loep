@@ -10,10 +10,10 @@ import { FIXTURES, metingHome, prepareBacklog, silent } from "./meting.ts";
 import { backlogPath, cliArgs, reportsDir, siteDir, stateDir, toolboxCli } from "./paths.ts";
 import { lastWords, readTranscript } from "./run.ts";
 import { handOutMissing, lockPath, pauseSite, runSite, statePath, transcriptPath } from "./runner.ts";
-import { acquireLock, isGone, PHASES_NL, readState, regieRuns, releaseLock, siteState, standNl, updateSite, type SiteState } from "./state.ts";
+import { acquireLock, isGone, PHASES_NL, readState, regieRuns, releaseLock, siteState, standNl, stillRuns, updateSite, type SiteState } from "./state.ts";
 import { versionNl } from "./version.ts";
 
-const USAGE = `loep add|run|status|pause|resume|log|doctor: het harnas, loep over een backlog van sites, met een mens erbij waar dat nodig is
+const USAGE = `loep add|run|status|pause|resume|stop|log|doctor: het harnas, loep over een backlog van sites, met een mens erbij waar dat nodig is
 
   add <url> [--slug <naam>] [--name <naam>] [--organisation <naam>] [--purpose verbeteren|verantwoorden]
             [--allow-sending] [--max-sends <n>] [--also-origin <url>]... [--never-open <host>]...
@@ -31,6 +31,8 @@ const USAGE = `loep add|run|status|pause|resume|log|doctor: het harnas, loep ove
   status [<site>] [--json]               De backlog met de stand van elke site, of wat er met één site
                                          gebeurde en wat er nu moet
   pause <site>                           Zet een site stil; de run blijft staan
+  stop <site>                            Stop de regie van een site die nog loopt, zoals Ctrl-C dat doet;
+                                         de run blijft staan en loep resume gaat verder
   doctor [--routes]                      Controleer wat een run nodig heeft, en met --routes ook VLAM
 
 De menselijke stappen van een run staan onder \`audit\`: \`loep audit login <site>\` opent het venster
@@ -136,7 +138,7 @@ function statusTextNl(site: Site, site_: SiteState, words: string[] = []): strin
     lines.push(
       "",
       regieRuns(site_)
-        ? `  Het proces van loep is weg, maar de regie loopt nog in proces ${String(site_.regiePid)}. Wacht tot die stopt, of stop hem met: kill ${String(site_.regiePid)}. Daarna gaat loep run --only ${site.slug} verder in dezelfde run.`
+        ? `  Het proces van loep is weg, maar de regie loopt nog in proces ${String(site_.regiePid)}. Stop hem met: loep stop ${site.slug}. Daarna gaat loep run --only ${site.slug} verder in dezelfde run.`
         : `  Het proces van loep is weg terwijl de run nog liep. loep run --only ${site.slug} gaat verder in dezelfde run.`,
     );
   }
@@ -261,7 +263,7 @@ async function runBacklog(options: { sites?: string | undefined; only?: string |
     const busy = todo.filter((entry) => regieRuns(siteState(state, entry.slug)));
     for (const entry of busy) {
       const known = siteState(state, entry.slug);
-      process.stdout.write(`${entry.slug}: de regie loopt nog in proces ${String(known.regiePid)}, ook al is loep zelf weg. Stop hem met: kill ${String(known.regiePid)}, en ga daarna verder met: loep run --only ${entry.slug}\n`);
+      process.stdout.write(`${entry.slug}: de regie loopt nog in proces ${String(known.regiePid)}, ook al is loep zelf weg. Stop hem met: loep stop ${entry.slug}, en ga daarna verder met: loep run --only ${entry.slug}\n`);
     }
     const runnable = todo.filter((entry) => !busy.includes(entry));
     if (runnable.length === 0) {
@@ -291,6 +293,47 @@ async function resumeSite(site: Site, what: string | undefined): Promise<void> {
     report(site, result);
     if (result.phase === "gepauzeerd") process.exitCode = 130;
   });
+}
+
+/** Give a process the stop signal; false when it is already gone or belongs to another user, which is no reason to fail a stop. */
+function signalStop(pid: number): boolean {
+  try {
+    process.kill(pid, "SIGTERM");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The state a moment after loep got the stop signal, so `stop` can say what became of the run. A loep
+ * that was killed before its handler ran leaves "loopt" with a process that is gone; that becomes
+ * "gepauzeerd", unless its regie still runs: then the run has not stopped, and the state says so.
+ */
+async function settledAfterStop(slug: string): Promise<SiteState> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const now = siteState(readState(statePath()), slug);
+    if (now.phase !== "loopt") return now;
+    // `isGone` once per round: a process that dies between two calls makes the second answer disagree with
+    // the first, and the state then reads "loopt" for a loep that is already gone.
+    if (isGone(now)) {
+      if (regieRuns(now)) return now;
+      return updateSite(statePath(), slug, { phase: "gepauzeerd", pid: null, regiePid: null, regieSince: null });
+    }
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  return siteState(readState(statePath()), slug);
+}
+
+/**
+ * The state once the regie that got the stop signal is really gone. Its pid may only leave the state then:
+ * a loep started in the meantime takes the run for free and puts a second regie on the same evidence (#748, review).
+ * A regie that keeps running stays in the state, so `loep run` keeps refusing that site.
+ */
+async function settledAfterRegieStop(slug: string, pid: number, since: string): Promise<SiteState> {
+  for (let attempt = 0; attempt < 50 && stillRuns(pid, since); attempt++) await new Promise((done) => setTimeout(done, 100));
+  if (stillRuns(pid, since)) return siteState(readState(statePath()), slug);
+  return updateSite(statePath(), slug, { phase: "gepauzeerd", pid: null, regiePid: null, regieSince: null });
 }
 
 /** What loep needs after a person did something, said to the regie at the next resume. */
@@ -389,15 +432,44 @@ async function main(argv: string[]): Promise<void> {
       const known = siteState(readState(statePath()), site.slug);
       // A regie that still runs does not stop because the state says so; the state and the run would drift apart.
       if (known.phase === "loopt" && !isGone(known)) {
-        throw new Error(`${site.slug} loopt nu, in proces ${known.pid}. Stop loep in dat venster met Ctrl-C, of met: kill ${known.pid}. De run blijft staan en gaat verder met: loep resume ${site.slug}`);
+        throw new Error(`${site.slug} loopt nu, in proces ${known.pid}. Stop hem met: loep stop ${site.slug}. De run blijft staan en gaat verder met: loep resume ${site.slug}`);
       }
       // A regie that outlived loep would go on writing in the run; the state would say it stands still.
       if (regieRuns(known)) {
-        throw new Error(`de regie van ${site.slug} loopt nog in proces ${String(known.regiePid)}, ook al is loep zelf weg. Stop die eerst: kill ${String(known.regiePid)}. Daarna: loep pause ${site.slug}`);
+        throw new Error(`de regie van ${site.slug} loopt nog in proces ${String(known.regiePid)}, ook al is loep zelf weg. Stop die eerst: loep stop ${site.slug}. Daarna: loep pause ${site.slug}`);
       }
       pauseSite(site.slug);
       process.stdout.write(`${site.slug} staat stil. Ga verder met: loep resume ${site.slug}\n`);
       return;
+    }
+    case "stop": {
+      if (target === undefined) throw new Error("loep stop heeft een site nodig");
+      const backlog = readBacklog(backlogPath());
+      const site = findSite(backlog.sites, target);
+      const known = siteState(readState(statePath()), site.slug);
+      // The same end as Ctrl-C in the window of `loep run`: loep hears the signal, stops its regie, writes
+      // "gepauzeerd" and starts no next turn or next site. The run stays, so `resume` goes on where it was.
+      if (known.phase === "loopt" && !isGone(known) && known.pid !== null) {
+        const signalled = signalStop(known.pid);
+        const after = await settledAfterStop(site.slug);
+        const ended = after.phase !== "loopt" ? `, stand ${standNl(after)}` : "; het duurt nog even voor het stopt";
+        const heard = signalled ? `kreeg het stopsignaal in proces ${String(known.pid)}` : `was in proces ${String(known.pid)} al weg`;
+        process.stdout.write(`${site.slug}: loep ${heard}${ended}. De run blijft staan; ga verder met: loep resume ${site.slug}\n`);
+        return;
+      }
+      // A loep that was killed with a signal it could not catch leaves its regie behind: that one gets the signal itself.
+      if (regieRuns(known)) {
+        const regiePid = known.regiePid!;
+        signalStop(regiePid);
+        const after = await settledAfterRegieStop(site.slug, regiePid, known.regieSince!);
+        process.stdout.write(
+          regieRuns(after)
+            ? `${site.slug}: de regie in proces ${String(regiePid)} kreeg het stopsignaal, maar loopt nog. De run blijft staan; wacht tot hij stopt en ga dan verder met: loep resume ${site.slug}\n`
+            : `${site.slug}: de regie stopte in proces ${String(regiePid)}, ook al was loep zelf weg. De run blijft staan; ga verder met: loep resume ${site.slug}\n`,
+        );
+        return;
+      }
+      throw new Error(`${site.slug} loopt niet: er is geen loep en geen regie om te stoppen`);
     }
     case "run":
       await runBacklog({ sites: values.sites, only: values.only, newRun: values.new === true });
