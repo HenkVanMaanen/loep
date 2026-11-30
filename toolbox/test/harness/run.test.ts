@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Site } from "../../src/harness/backlog.ts";
 import { toolboxCli } from "../../src/harness/paths.ts";
 import { stepOf } from "../../src/harness/backend.ts";
-import { isSealed, readQuestion, readTranscript } from "../../src/harness/run.ts";
+import { isSealed, readQuestion, readTranscript, runSnapshot } from "../../src/harness/run.ts";
 import { handOutMissing, runSite, spaceProblemNl } from "../../src/harness/runner.ts";
 import { readState, siteState, updateSite } from "../../src/harness/state.ts";
 
 /** The fake regie seals the way the regie does: with loep, so that `verify` agrees. */
 const SEAL = `node ${toolboxCli} seal --run "$run" >/dev/null`;
+/** A fake regie that did something leaves a result in the run: that is what growth is (#741). */
+const WORK = `mkdir -p "$run/uitkomst" && echo '{}' > "$run/uitkomst/stap-$n.json"`;
 
 const site = (overrides: Partial<Site> = {}): Site => ({
   url: "https://www.voorbeeld.nl/",
@@ -141,7 +143,7 @@ run=""
 while [ $# -gt 0 ]; do case "$1" in --add-dir) run="$2"; shift ;; esac; shift; done
 n=0; [ -f beurten ] && n=$(cat beurten); n=$((n + 1)); echo $n > beurten
 echo "$alles" > "args-$n.txt"
-if [ "$n" = "1" ]; then echo vooruitgang > "$run/vooruitgang.txt"; fi
+if [ "$n" = "1" ]; then ${WORK}; fi
 if [ "$n" = "2" ]; then ${SEAL}; fi
 echo '{"type":"result","result":"klaar"}'`);
   const state = await runSite({ site: site() });
@@ -153,6 +155,20 @@ echo '{"type":"result","result":"klaar"}'`);
   assert.match(tweede, /De vorige beurt stopte zonder een vraag/);
   assert.match(tweede, /pending --run .* --brief/);
   assert.match(readFileSync(join(dir, "loep.log"), "utf8"), /beurt 1 van 20/);
+});
+
+test("een beurt die golven en sessies draaide en antwoorden schreef is groei, ook zonder stap in het manifest (#741)", async () => {
+  // De golven, de sessies en `audit waves` schrijven geen manifeststap: hun werk staat in de run zelf.
+  const home = fakeHome(`run=""
+while [ $# -gt 0 ]; do case "$1" in --add-dir) run="$2"; shift ;; esac; shift; done
+n=0; [ -f beurten ] && n=$(cat beurten); n=$((n + 1)); echo $n > beurten
+if [ "$n" = "1" ]; then mkdir -p "$run/antwoorden" && echo '{}' > "$run/antwoorden/1.1.1.json"; fi
+if [ "$n" = "2" ]; then ${SEAL}; fi
+echo '{"type":"result","result":"klaar"}'`);
+  const state = await runSite({ site: site() });
+  assert.equal(state.phase, "klaar", "de antwoorden van de eerste beurt tellen als groei");
+  const dir = join(home, ".loep", "voorbeeld.nl");
+  assert.equal(readFileSync(join(dir, "beurten"), "utf8").trim(), "2");
 });
 
 test("een regie die de run niet laat groeien krijgt geen tweede beurt", async () => {
@@ -358,7 +374,7 @@ test("een oud zegel na een antwoord is geen afgemaakte run: de regie moet opnieu
 while [ $# -gt 0 ]; do case "$1" in --add-dir) run="$2"; shift ;; esac; shift; done
 if [ -f hervat ]; then
   n=0; [ -f beurten ] && n=$(cat beurten); n=$((n + 1)); echo $n > beurten
-  if [ "$n" = "1" ]; then echo nieuw > "$run/evaluation-nieuw.txt"; fi
+  if [ "$n" = "1" ]; then ${WORK}; fi
   if [ "$n" = "2" ]; then ${SEAL} --again "de mens legde een antwoord vast"; fi
 fi
 echo '{"type":"result","result":"klaar"}'`);
@@ -378,7 +394,7 @@ test("een mens die hervat, geeft de run zijn beurten terug", async () => {
   const home = fakeHome(`run=""
 while [ $# -gt 0 ]; do case "$1" in --add-dir) run="$2"; shift ;; esac; shift; done
 n=0; [ -f beurten ] && n=$(cat beurten); n=$((n + 1)); echo $n > beurten
-if [ "$n" = "2" ]; then echo meer > "$run/meer.txt"; fi
+if [ "$n" = "2" ]; then ${WORK}; fi
 if [ "$n" = "3" ]; then ${SEAL}; fi
 echo '{"type":"result","result":"klaar"}'`);
   const first = await runSite({ site: site() });
@@ -389,4 +405,33 @@ echo '{"type":"result","result":"klaar"}'`);
   assert.equal(first.phase, "fout");
   const again = await runSite({ site: site(), resumeNl: "De mens keek ernaar.", byPerson: true });
   assert.equal(again.phase, "klaar");
+});
+
+test("de groei van een run is wat er in de run bij kwam, niet de wijzigingstijd en niet de stapelog (#741)", () => {
+  const run = mkdtempSync(join(tmpdir(), "loep-groei-"));
+  try {
+    assert.match(runSnapshot(run), /^inhoud /);
+    assert.equal(runSnapshot(join(run, "bestaat-niet")), "leeg");
+    writeFileSync(join(run, "manifest.json"), JSON.stringify({ purpose: "verbeteren", steps: [{ command: "inventory" }] }));
+    const one = runSnapshot(run);
+    // Een commando dat alleen een stap in het manifest schrijft is geen groei: er kwam geen resultaat bij.
+    writeFileSync(join(run, "manifest.json"), JSON.stringify({ purpose: "verbeteren", steps: [{ command: "inventory" }, { command: "states" }] }));
+    assert.equal(runSnapshot(run), one, "een stap erbij is geen groei");
+    // Wat het manifest buiten de stapelog zegt telt wel: `audit purpose` schrijft daar en nergens anders.
+    writeFileSync(join(run, "manifest.json"), JSON.stringify({ purpose: "verantwoorden", steps: [{ command: "inventory" }, { command: "states" }] }));
+    const purpose = runSnapshot(run);
+    assert.notEqual(purpose, one, "een gewijzigd doel in het manifest is groei");
+    // Een bestand aanraken ook niet: alleen de tijd verandert.
+    writeFileSync(join(run, "antwoorden.json"), "{}\n");
+    const two = runSnapshot(run);
+    utimesSync(join(run, "antwoorden.json"), new Date(), new Date(Date.now() + 60_000));
+    assert.equal(runSnapshot(run), two, "alleen een aanraking telt niet als groei");
+    // Een antwoord dat erbij kwam wel.
+    assert.notEqual(two, one, "een bestand dat erbij kwam is groei");
+    mkdirSync(join(run, "antwoorden"));
+    writeFileSync(join(run, "antwoorden", "1.1.1.json"), "{}\n");
+    assert.notEqual(runSnapshot(run), two, "een antwoord in een map is ook groei");
+  } finally {
+    rmSync(run, { recursive: true, force: true });
+  }
 });

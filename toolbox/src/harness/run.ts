@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { backendCommand, backendOfLine, keepInTranscript, stepOf, transcriptText, type Backend } from "./backend.ts";
@@ -138,27 +139,53 @@ export function isSealed(run: string): boolean {
 }
 
 /**
- * What the run holds now: how many files and when the last one changed. A regie that ends its turn
- * without a question or a seal is asked to go on, but not when it left the run exactly as it found it:
- * that is a regie that is stuck, and a second turn would only cost the same minutes again.
+ * What the run holds now: every file it wrote, by path and size, and the manifest without its step
+ * log. A regie that ends her turn without a question or a seal is asked to go on, but not when the
+ * run is the same as before: that is a regie that is stuck, and a second turn would only cost the
+ * same minutes again. The modification time is no measure, because every touch counts as growth and
+ * a regie that keeps rewriting the same file then looks busy until her turns are gone. The step log
+ * is no measure either: a command that runs again is a step without a result. The rest of the
+ * manifest does count, because a command like `audit purpose` writes there and nowhere else (#741).
  */
 export function runSnapshot(run: string): string {
   if (!existsSync(run)) return "leeg";
-  let files = 0;
-  let latest = 0;
-  const walk = (dir: string): void => {
+  return `inhoud ${written(run)}`;
+}
+
+/**
+ * What the run wrote: a new answer, observation or screenshot counts, a file that is written again
+ * with the same length does not. The manifest counts without its step log: a step that came by is no
+ * growth, a purpose that changed is (#741).
+ */
+function written(run: string): string {
+  const entries: string[] = [];
+  const walk = (dir: string, prefix: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else {
-        files += 1;
-        const time = statSync(path).mtimeMs;
-        if (time > latest) latest = time;
-      }
+      const name = `${prefix}${entry.name}`;
+      if (entry.isDirectory()) walk(path, `${name}/`);
+      else if (name === "manifest.json") entries.push(`${name}\u0000${manifestWithoutSteps(path)}`);
+      else entries.push(`${name}\u0000${String(statSync(path).size)}`);
     }
   };
-  walk(run);
-  return `${files}:${latest}`;
+  walk(run, "");
+  entries.sort();
+  return createHash("sha256").update(entries.join("\n")).digest("hex").slice(0, 16);
+}
+
+/**
+ * The manifest without the steps: a step says that a command ran, not what came of it, so a command
+ * that runs in a circle would count as growth there. A file that cannot be read counts as unchanged
+ * rather than as growth.
+ */
+function manifestWithoutSteps(path: string): string {
+  try {
+    const manifest = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    delete manifest["steps"];
+    return JSON.stringify(manifest);
+  } catch {
+    return "onleesbaar";
+  }
 }
 
 /** Shown as the last resort of `status`: the last lines of the transcript, without the JSON around them. */

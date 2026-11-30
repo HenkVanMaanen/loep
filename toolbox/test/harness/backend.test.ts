@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { agentArgs, backendOfLine, chooseBackend, finalTextOf, regieArgs, regieEnvOf, stepOf, transcriptText } from "../../src/harness/backend.ts";
+import { agentArgs, backendOfLine, chooseBackend, finalTextOf, regieArgs, regieEnv, regieEnvOf, stepOf, transcriptText } from "../../src/harness/backend.ts";
 
 /*
  * The agent is a fact of the machine, not part of loep: `LOEP_REGIE` picks one, otherwise the first that
@@ -145,4 +145,69 @@ test("een transcript leest ook als niemand zegt welke agent het schreef", () => 
   assert.equal(backendOfLine(JSON.stringify({ type: "tool_use", part: { tool: "bash" } })), "opencode");
   assert.equal(backendOfLine(JSON.stringify({ type: "assistant", message: { content: [] } })), "vlam-claude");
   assert.equal(backendOfLine("geen json"), "vlam-claude");
+});
+
+test("de regie krijgt wat ze nodig heeft en niet de rest van de omgeving (#741)", () => {
+  const env = regieEnv({
+    PATH: "/usr/bin:/bin",
+    HOME: "/Users/voorbeeld",
+    LANG: "nl_NL.UTF-8",
+    LC_ALL: "nl_NL.UTF-8",
+    HTTPS_PROXY: "http://proxy.intern:3128",
+    SSH_AUTH_SOCK: "/tmp/agent.sock",
+    PLAYWRIGHT_BROWSERS_PATH: "/opt/browsers",
+    LOEP_HOME: "/tmp/onderzoeken",
+    LOEP_IMAP_USER: "onderzoek",
+    LOEP_IMAP_PASSWORD: "wachtwoord",
+    LOEP_IMAP_ADDRESS: "onderzoek@voorbeeld.nl",
+    LOEP_VOICEOVER: "off",
+    LOEP_VOICEOVER_VM: "schermlezer",
+    ANTHROPIC_AUTH_TOKEN: "sleutel",
+    VLAM_KEY: "sleutel",
+    // Wat niet mee mag: een token van de persoon, ook als hij in deze sessie staat.
+    GITHUB_TOKEN: "ghp_voorbeeld",
+    NPM_TOKEN: "npm_voorbeeld",
+    AWS_SECRET_ACCESS_KEY: "aws_voorbeeld",
+    CLAUDE_CODE_MESSAGING_TOKEN: "token-van-deze-sessie",
+    "CUSTOM_SECRET": "geheim",
+  });
+  assert.equal(env["PATH"], "/usr/bin:/bin");
+  assert.equal(env["HOME"], "/Users/voorbeeld");
+  assert.equal(env["LC_ALL"], "nl_NL.UTF-8");
+  assert.equal(env["HTTPS_PROXY"], "http://proxy.intern:3128");
+  assert.equal(env["SSH_AUTH_SOCK"], "/tmp/agent.sock");
+  assert.equal(env["PLAYWRIGHT_BROWSERS_PATH"], "/opt/browsers");
+  // Waar de runs staan, en de mailbox die de regie zelf opent.
+  assert.equal(env["LOEP_HOME"], "/tmp/onderzoeken");
+  assert.equal(env["LOEP_IMAP_USER"], "onderzoek");
+  assert.equal(env["LOEP_IMAP_PASSWORD"], "wachtwoord");
+  assert.equal(env["LOEP_IMAP_ADDRESS"], "onderzoek@voorbeeld.nl");
+  // De schermlezer is een meetinstrument als de rest: verzet de persoon hem, dan moet een run dat weten.
+  assert.equal(env["LOEP_VOICEOVER"], "off");
+  assert.equal(env["LOEP_VOICEOVER_VM"], "schermlezer");
+  assert.equal(env["ANTHROPIC_AUTH_TOKEN"], "sleutel");
+  assert.equal(env["VLAM_KEY"], "sleutel");
+  for (const name of ["GITHUB_TOKEN", "NPM_TOKEN", "AWS_SECRET_ACCESS_KEY", "CLAUDE_CODE_MESSAGING_TOKEN", "CUSTOM_SECRET"]) {
+    assert.equal(env[name], undefined, `${name} hoort niet in de omgeving van een regie`);
+  }
+});
+
+test("regieEnvOf filtert de omgeving en zet daarna de eigen mappen (#741)", () => {
+  const home = mkdtempSync(join(tmpdir(), "backend-filter-"));
+  const before = process.env["LOEP_HOME"];
+  process.env["LOEP_HOME"] = home;
+  try {
+    const source = { PATH: "/usr/bin:/bin", GITHUB_TOKEN: "ghp_voorbeeld", CLAUDE_CONFIG_DIR: "/van-de-persoon", OPENCODE_CONFIG: "/van-de-persoon" };
+    const claude = regieEnvOf("vlam-claude", source);
+    assert.equal(claude["PATH"], "/usr/bin:/bin");
+    assert.equal(claude["GITHUB_TOKEN"], undefined, "een token van de persoon komt ook via regieEnvOf niet mee");
+    assert.equal(claude["CLAUDE_CONFIG_DIR"], join(home, ".loep", "claude-home"));
+    const opencode = regieEnvOf("opencode", source);
+    assert.equal(opencode["GITHUB_TOKEN"], undefined);
+    assert.equal(opencode["OPENCODE_CONFIG"], join(home, ".loep", "opencode", "opencode.json"));
+  } finally {
+    if (before === undefined) delete process.env["LOEP_HOME"];
+    else process.env["LOEP_HOME"] = before;
+    rmSync(home, { recursive: true, force: true });
+  }
 });
