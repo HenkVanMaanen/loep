@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { coveredPage, coveredRun } from "./fixtures/covered-run.ts";
 import { readDossierInFull } from "./fixtures/dossier-reads.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,14 +19,10 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 const HOME = "https://site.test/";
 const CONTACT = "https://site.test/contact/";
 // The least of a run that task generation reads: two pages, a site model with a type for each.
-const run = {
+const run = coveredRun([coveredPage("P1", HOME), coveredPage("P2", CONTACT)], {
   dir,
-  inventory: { baseUrl: HOME },
+  inventory: { baseUrl: HOME } as unknown as RunData["inventory"],
   writes: null,
-  pages: [
-    { label: "P1", item: { url: HOME } },
-    { label: "P2", item: { url: CONTACT } },
-  ],
   siteModel: {
     version: 1,
     baseUrl: HOME,
@@ -39,7 +36,7 @@ const run = {
     frames: [],
     notesNl: [],
   },
-} as unknown as RunData;
+});
 const options = { run, only: ["1.4.3", "1.4.11"], buildDossier: () => ({ legend: { P1: {}, P2: {} }, evidence: { contrast: {} } }) };
 
 const write = (path: string, value: unknown): void => {
@@ -121,6 +118,152 @@ test("654: a walk opens a component at the width its recipe was recorded at, and
   assert.equal(walkWidthFor({ maxWidth: 767 }, undefined), 360);
   assert.equal(walkWidthFor({ maxWidth: 339 }, 360), 339, "a recording outside the limits is not followed");
   assert.equal(walkWidthFor({ minWidth: 400, maxWidth: 600 }, undefined), 400);
+});
+
+test("tasks refuses to write judgments while the sweep of the round is not complete (#765)", async () => {
+  const sweepDir = mkdtempSync(join(tmpdir(), "loep-tasks-sweep-"));
+  try {
+    const siteModel = { ...run.siteModel!, pageTypes: run.siteModel!.pageTypes.filter((type) => type.id === "start") };
+    const covered = (extra: Record<string, unknown> = {}): RunData => coveredRun([coveredPage("P1", HOME, extra)], { dir: sweepDir, inventory: { baseUrl: HOME } as unknown as RunData["inventory"], writes: null, siteModel });
+    const buildDossier = (): { legend: Record<string, unknown>; evidence: Record<string, unknown> } => ({ legend: { P1: {} }, evidence: { contrast: {} } });
+    // A complete sweep: the judgment tasks are written.
+    assert.deepEqual(await instrumentTasks(sweepDir, { run: covered(), only: ["1.4.3"], buildDossier }), { walks: 1, judges: 1, verifiers: 0, finishers: 0 });
+    const before = readFileSync(join(sweepDir, "tasks", "index.json"), "utf8");
+    // A page without the order measured wide and at 320 pixels: the sweep of this round is not complete.
+    const incomplete = covered({ order: undefined, order320: undefined });
+    const pending = await instrumentPending(sweepDir, { run: incomplete });
+    assert.match(pending.sweepIncomplete ?? "", /^de veegronde van deze ronde is nog niet af: op 1 pagina ontbreken metingen \(P1\)\. Draai sweep opnieuw en daarna tasks$/);
+    assert.deepEqual([pending.walks, pending.judges, pending.verifiers, pending.finishers], [[], [], [], []], "no agent is offered work on an unfinished sweep");
+    await assert.rejects(instrumentTasks(sweepDir, { run: incomplete, only: ["1.4.3"], buildDossier }), (error: Error) => error.message.startsWith("de veegronde van deze ronde is nog niet af: op 1 pagina ontbreken metingen (P1). Draai sweep opnieuw en daarna tasks. Een beoordeling op de metingen van nu zou vervallen zodra de veegronde iets schrijft"));
+    assert.equal(readFileSync(join(sweepDir, "tasks", "index.json"), "utf8"), before, "the refusal writes no task and leaves the earlier index as it was");
+    // The same run with the measurement there: the tasks are written again.
+    assert.deepEqual(await instrumentTasks(sweepDir, { run: covered(), only: ["1.4.3"], buildDossier }), { walks: 1, judges: 1, verifiers: 0, finishers: 0 });
+  } finally {
+    rmSync(sweepDir, { recursive: true, force: true });
+  }
+});
+
+test("tasks writes when the gate turned the missing measurement into a limitation (#765)", async () => {
+  const gateDir = mkdtempSync(join(tmpdir(), "loep-tasks-gate-"));
+  try {
+    const siteModel = { ...run.siteModel!, pageTypes: run.siteModel!.pageTypes.filter((type) => type.id === "start") };
+    const covered = (extra: Record<string, unknown> = {}): RunData => coveredRun([coveredPage("P1", HOME, extra)], { dir: gateDir, inventory: { baseUrl: HOME } as unknown as RunData["inventory"], writes: null, siteModel });
+    const buildDossier = (): { legend: Record<string, unknown>; evidence: Record<string, unknown> } => ({ legend: { P1: {} }, evidence: { contrast: {} } });
+    assert.deepEqual(await instrumentTasks(gateDir, { run: covered(), only: ["1.4.3"], buildDossier }), { walks: 1, judges: 1, verifiers: 0, finishers: 0 });
+    const incomplete = covered({ order: undefined, order320: undefined });
+    await assert.rejects(instrumentTasks(gateDir, { run: incomplete, only: ["1.4.3"], buildDossier }), /de veegronde van deze ronde is nog niet af/);
+    // The gate gave up on this gap after every return and named it in gate.json: the run goes on with it, so tasks does too.
+    writeFileSync(join(gateDir, "gate.json"), JSON.stringify({ limitations: [{ check: "coverage", page: "P1", url: HOME, state: "default", measured: { missing: ["orderComparedWide", "orderCompared320"] }, missingNl: "De veegronde mat dit na de laatste verkenning nog steeds niet." }] }));
+    assert.equal((await instrumentPending(gateDir, { run: incomplete })).sweepIncomplete, undefined);
+    assert.deepEqual(await instrumentTasks(gateDir, { run: incomplete, only: ["1.4.3"], buildDossier }), { walks: 1, judges: 1, verifiers: 0, finishers: 0 });
+  } finally {
+    rmSync(gateDir, { recursive: true, force: true });
+  }
+});
+
+test("a gate limitation covers only the measurement it gave up on (#765)", async () => {
+  const limitDir = mkdtempSync(join(tmpdir(), "loep-tasks-limit-"));
+  try {
+    const siteModel = { ...run.siteModel!, pageTypes: run.siteModel!.pageTypes.filter((type) => type.id === "start") };
+    const covered = (pageExtra: Record<string, unknown> = {}, runExtra: Partial<RunData> = {}): RunData => coveredRun([coveredPage("P1", HOME, pageExtra)], { dir: limitDir, inventory: { baseUrl: HOME } as unknown as RunData["inventory"], writes: null, siteModel, ...runExtra });
+    const buildDossier = (): { legend: Record<string, unknown>; evidence: Record<string, unknown> } => ({ legend: { P1: {} }, evidence: { contrast: {} } });
+    const limit = (entry: Record<string, unknown>): void => writeFileSync(join(limitDir, "gate.json"), JSON.stringify({ limitations: [entry] }));
+    // The gate gave up on the order measurement of this page, not on every measurement of it: the text spacing still misses.
+    limit({ check: "coverage", page: "P1", url: HOME, state: "default", measured: { missing: ["orderComparedWide", "orderCompared320"] }, missingNl: "De orde is niet vergeleken." });
+    await assert.rejects(instrumentTasks(limitDir, { run: covered({ spacedText: undefined }), only: ["1.4.3"], buildDossier }), /de veegronde van deze ronde is nog niet af/);
+    // The measurement it does name passes.
+    assert.deepEqual(await instrumentTasks(limitDir, { run: covered({ order: undefined, order320: undefined }), only: ["1.4.3"], buildDossier }), { walks: 1, judges: 1, verifiers: 0, finishers: 0 });
+    // A stage the gate gave up on does not exempt another stage: contrast missing is no reason to accept states missing.
+    limit({ check: "sweep-complete", page: null, url: null, state: "default", measured: { stage: "contrast" }, missingNl: "De contrastmeting heeft niet gedraaid." });
+    await assert.rejects(instrumentTasks(limitDir, { run: covered({}, { states: null }), only: ["1.4.3"], buildDossier }), /de interactieproef \(states\) heeft niet gedraaid/);
+    assert.deepEqual(await instrumentTasks(limitDir, { run: covered({}, { contrast: null }), only: ["1.4.3"], buildDossier }), { walks: 1, judges: 1, verifiers: 0, finishers: 0 });
+    // A limitation written by the previous release has no measured on it. It still lets the run it approved through,
+    // or an upgrade would pause a run that the gate already finished (#765, review).
+    limit({ check: "sweep-complete", page: null, url: null, state: "default", missingNl: "Na 2 keer terug naar de verkenner nog open: De contrastmeting heeft niet gedraaid." });
+    assert.deepEqual(await instrumentTasks(limitDir, { run: covered({}, { contrast: null }), only: ["1.4.3"], buildDossier }), { walks: 1, judges: 1, verifiers: 0, finishers: 0 });
+    // Two probes without another field are still two measurements: one limitation does not cover the other.
+    const base = covered();
+    const pointerKinds = { ...base, states: { ...base.states!, hoverCoverage: { ...base.states!.hoverCoverage!, kinds: undefined } } } as RunData;
+    limit({ check: "coverage", page: null, url: null, state: "default", measured: { probe: "pointerKinds" }, missingNl: "De proef per soort is niet gedaan." });
+    assert.deepEqual(await instrumentTasks(limitDir, { run: pointerKinds, only: ["1.4.3"], buildDossier }), { walks: 1, judges: 1, verifiers: 0, finishers: 0 });
+    const noSingleKeys = { ...base, states: { ...base.states!, singleKeys: undefined } } as unknown as RunData;
+    await assert.rejects(instrumentTasks(limitDir, { run: noSingleKeys, only: ["1.4.3"], buildDossier }), /de veegronde van deze ronde is nog niet af/);
+  } finally {
+    rmSync(limitDir, { recursive: true, force: true });
+  }
+});
+
+test("an accepted gap matches the address of the page, as the gate matches it (#765)", async () => {
+  const acceptedDir = mkdtempSync(join(tmpdir(), "loep-tasks-accepted-"));
+  try {
+    const siteModel = {
+      ...run.siteModel!,
+      pageTypes: run.siteModel!.pageTypes.filter((type) => type.id === "start"),
+      acceptedGaps: [{ check: "coverage", page: HOME, reasonNl: "Deze meting lukt op deze pagina niet.", observation: "r-0001", decidedBy: "persoon" }],
+    };
+    const covered = (extra: Record<string, unknown> = {}): RunData => coveredRun([coveredPage("P1", HOME, extra)], { dir: acceptedDir, inventory: { baseUrl: HOME } as unknown as RunData["inventory"], writes: null, siteModel: siteModel as unknown as RunData["siteModel"] });
+    const buildDossier = (): { legend: Record<string, unknown>; evidence: Record<string, unknown> } => ({ legend: { P1: {} }, evidence: { contrast: {} } });
+    // The gap names the page as P1; the accepted gap and the gate name its address. The address decides.
+    assert.deepEqual(await instrumentTasks(acceptedDir, { run: covered({ order: undefined, order320: undefined }), only: ["1.4.3"], buildDossier }), { walks: 1, judges: 1, verifiers: 0, finishers: 0 });
+  } finally {
+    rmSync(acceptedDir, { recursive: true, force: true });
+  }
+});
+
+test("tasks refuses when a stage of the sweep did not run or a page was not measured (#765)", async () => {
+  const stageDir = mkdtempSync(join(tmpdir(), "loep-tasks-stage-"));
+  try {
+    const siteModel = { ...run.siteModel!, pageTypes: run.siteModel!.pageTypes.filter((type) => type.id === "start") };
+    const covered = (extra: Partial<RunData> = {}): RunData => coveredRun([coveredPage("P1", HOME)], { dir: stageDir, inventory: { baseUrl: HOME } as unknown as RunData["inventory"], writes: null, siteModel, ...extra });
+    const buildDossier = (): { legend: Record<string, unknown>; evidence: Record<string, unknown> } => ({ legend: { P1: {} }, evidence: { contrast: {} } });
+    assert.deepEqual(await instrumentTasks(stageDir, { run: covered(), only: ["1.4.3"], buildDossier }), { walks: 1, judges: 1, verifiers: 0, finishers: 0 });
+    const refuse = (run: RunData, said: RegExp): Promise<void> => assert.rejects(instrumentTasks(stageDir, { run, only: ["1.4.3"], buildDossier }), (error: Error) => said.test(error.message));
+    // A stage that never ran leaves nothing to judge on, even when every page has its measurements.
+    await refuse(covered({ contrast: null }), /de contrastmeting \(contrast\) heeft niet gedraaid/);
+    await refuse(covered({ states: null }), /de interactieproef \(states\) heeft niet gedraaid/);
+    await refuse(covered({ siteStates: null }), /de toestanden daaruit zijn niet vastgelegd/);
+    // A page collect could not measure is not in the run at all, so its absence has to be named.
+    await refuse(
+      covered({ collectFailed: [{ label: "P2", item: { url: CONTACT, kind: "structured", status: null, slug: "P2" }, error: "geen antwoord binnen 30 seconden" }] as NonNullable<RunData["collectFailed"]> }),
+      /1 pagina is niet gemeten \(P2\)/,
+    );
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+});
+
+test("pending names an unfinished sweep on a run that collect left half-written (#765)", async () => {
+  const halfDir = mkdtempSync(join(tmpdir(), "loep-tasks-half-"));
+  try {
+    mkdirSync(join(halfDir, "pages", "home"), { recursive: true });
+    mkdirSync(join(halfDir, "tasks"), { recursive: true });
+    writeFileSync(join(halfDir, "tasks", "index.json"), JSON.stringify({ flow: "instrumenten", templates: {}, withoutProcedure: [], only: [], walks: [], tasks: [] }));
+    // Inventory and sample are there, but collect stopped before the first probe: loadRun cannot read the page.
+    writeFileSync(join(halfDir, "inventory.json"), JSON.stringify({ baseUrl: HOME }));
+    writeFileSync(join(halfDir, "sample.json"), JSON.stringify({ items: [{ url: HOME, slug: "home", kind: "structured", status: 200 }] }));
+    const pending = await instrumentPending(halfDir);
+    assert.match(pending.sweepIncomplete ?? "", /^de veegronde van deze ronde is nog niet af: de metingen zijn nog niet te lezen\. Draai sweep opnieuw en daarna tasks$/);
+    assert.deepEqual([pending.walks, pending.judges, pending.verifiers, pending.finishers], [[], [], [], []]);
+    await assert.rejects(instrumentTasks(halfDir, { only: ["1.4.3"] }), (error: Error) => error.message === "de veegronde van deze ronde is nog niet af: de metingen zijn nog niet te lezen. Draai sweep opnieuw en daarna tasks");
+  } finally {
+    rmSync(halfDir, { recursive: true, force: true });
+  }
+});
+
+test("a corrupt inventory is not reported as an unfinished sweep (#765)", async () => {
+  const corruptDir = mkdtempSync(join(tmpdir(), "loep-tasks-corrupt-"));
+  try {
+    mkdirSync(join(corruptDir, "pages", "home"), { recursive: true });
+    mkdirSync(join(corruptDir, "tasks"), { recursive: true });
+    writeFileSync(join(corruptDir, "tasks", "index.json"), JSON.stringify({ flow: "instrumenten", templates: {}, withoutProcedure: [], only: [], walks: [], tasks: [] }));
+    writeFileSync(join(corruptDir, "inventory.json"), "{ this is not json");
+    writeFileSync(join(corruptDir, "sample.json"), JSON.stringify({ items: [] }));
+    // The run cannot be read, but not because the sweep is still writing: the broken file itself is the message.
+    await assert.rejects(instrumentPending(corruptDir), (error: Error) => /JSON/.test(error.message) && !/de veegronde/.test(error.message));
+    await assert.rejects(instrumentTasks(corruptDir, { only: ["1.4.3"] }), (error: Error) => /JSON/.test(error.message) && !/de veegronde/.test(error.message));
+  } finally {
+    rmSync(corruptDir, { recursive: true, force: true });
+  }
 });
 
 test("10: a mail that comes in changes no task, so a verdict on that task stays valid, and the links are not in it", async () => {

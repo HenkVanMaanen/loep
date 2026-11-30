@@ -5,7 +5,7 @@ import { PNG } from "pngjs";
 import { readJson, sha256, sha256File, writeFileAtomic, writeJson } from "../lib/canonical.ts";
 import { startedDownload } from "../lib/documents.ts";
 import { enginesToRetry, enginesWithoutResult, type EngineRun } from "../lib/engines.ts";
-import { expectedFocusable, pageCoverage, reachedByKeyboard, representativePages, stateCoverage } from "../lib/extractors.ts";
+import { expectedFocusable, reachedByKeyboard, representativePages } from "../lib/extractors.ts";
 import { type Manifest, type ManifestStep, stepStart, writeManifest } from "../lib/manifest.ts";
 import { readTemplate } from "../lib/templates.ts";
 import { exploreMinutesUsed, exploreRoundBudget, exploreTotalMinutes, sweepMinutes } from "../lib/explore-budget.ts";
@@ -14,12 +14,13 @@ import { notFoundProbes, siteHosts, siteLabel } from "../lib/origins.ts";
 import { uncoveredOperables, type CountedPage } from "../lib/operables.ts";
 import { cliCall } from "../lib/commands.ts";
 import { loadRun, type PageData, type RunData } from "../lib/rundata.ts";
-import { acceptedGapFor, frameAddress, frameEntry, frameStanding, NOT_OPENED_ON_PAGE_TYPE, notOpenedAdviceNl, pageTypeOf, REVIEW_STATE_CHECK, type AcceptedGapDecider, type Component } from "../lib/sitemodel.ts";
+import { acceptedGapFor, frameAddress, frameEntry, frameStanding, pageTypeOf, REVIEW_STATE_CHECK, type AcceptedGapDecider, type Component } from "../lib/sitemodel.ts";
 import { isLasting, refusedRunNl } from "../session/blockade.ts";
 import { drawMarks } from "../session/marks.ts";
 import { coversContent, type Overlay } from "../session/recipe.ts";
 import type { CapturedState } from "./modelsweep.ts";
 import { missedNl } from "../lib/sweepstamp.ts";
+import { fixedByReason, sweepCoverageGaps, sweepRunGaps } from "../lib/sweep-coverage.ts";
 
 /**
  * The evidence gate: is what the sweep collected good enough to judge a site on? First
@@ -160,20 +161,7 @@ const THRESHOLDS = { MIN_FOCUSABLE_FOR_SHARE, MIN_TAB_REACH, MIN_COMPONENTS_OPEN
 const percent = (share: number): string => `${Math.round(share * 100)}%`;
 const where = (element: { path: string[] }): string => element.path.join(" >>> ");
 
-/** What a reason says when the browser or the machine failed the measurement, not the site model: a crash, a time limit, a page that gave no answer. */
-const MEASUREMENT_FAILED = /geen antwoord binnen \d+ seconden|crash|Timeout \d+ ?ms exceeded|has been closed/i;
-
-/**
- * What a reason says when the site model failed: a step of a recipe that did not work (runSteps and replayRecipe write
- * "stap <n> (<command>) " before the error of the browser, so a click that times out under an overlay looks like a time limit),
- * or a state the explorer could not open. These go to the explorer whatever error follows.
- */
-const MODEL_FAILED = /^\s*(?:stap \d+ \(|de verkenner kon\b)/i;
-
-/** "sweep" when a new sweep can close a gap with this reason. */
-export function fixedByReason(reasonNl: string | null | undefined): "sweep" | "explorer" {
-  return reasonNl && !MODEL_FAILED.test(reasonNl) && MEASUREMENT_FAILED.test(reasonNl) ? "sweep" : "explorer";
-}
+export { fixedByReason } from "../lib/sweep-coverage.ts";
 
 const plain = (text: string): string => ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
 
@@ -243,6 +231,8 @@ export function gateChecks(run: RunData): { checks: Check[]; gaps: Gap[]; warnin
   for (const entry of run.collectFailed ?? []) {
     if (entry.item.kind === "embedded") limitations.push({ check: "frame-not-loaded", page: entry.label, url: entry.item.url, state: "default", missingNl: `Dit ingesloten venster is niet los gemeten (${entry.error}). Het staat wel op de pagina waarop het voorkomt, en die is gemeten.` });
   }
+  // The stages of the sweep and the pages collect could not measure are the sweep's too, and `tasks` refuses on the same gaps (#765).
+  const sweepRun = sweepRunGaps(run);
   for (const entry of run.inventory.skipped.filter((skipped) => skipped.reason.startsWith("failed to load") && !startedDownload(skipped.reason))) {
     limitations.push({ check: "page-not-loaded", page: null, url: entry.url, state: "default", missingNl: `Deze pagina laadde niet tijdens de inventaris en is niet onderzocht (${entry.reason}).` });
   }
@@ -250,7 +240,7 @@ export function gateChecks(run: RunData): { checks: Check[]; gaps: Gap[]; warnin
     "pages-loaded",
     [
       ...failed.map((page) => ({ check: "pages-loaded", ...on(page), state: "default", missingNl: `De pagina gaf bij het laden ${page.item.status === null ? "geen antwoord" : `status ${page.item.status}`}. Wat is vastgelegd, is een foutpagina.`, measured: { status: page.item.status } })),
-      ...(run.collectFailed ?? []).filter((entry) => entry.item.kind !== "embedded").map((entry) => ({ check: "pages-loaded", page: entry.label, url: entry.item.url, state: "default", missingNl: `De veegronde kon deze pagina ook bij een tweede poging niet meten (${entry.error.slice(0, 160)}). Er is geen bewijs van deze pagina; draai collect opnieuw voor deze pagina.`, measured: { collectError: entry.error }, fixedBy: "sweep" as const })),
+      ...sweepRun.pagesLoaded,
     ],
     `${run.pages.length} pagina's geladen`,
   );
@@ -305,28 +295,14 @@ export function gateChecks(run: RunData): { checks: Check[]; gaps: Gap[]; warnin
   }
   add("tab-contained", containedGaps, "geen Tab-proef bleef binnen één blok");
 
-  // 3c. What the sweep owes for every page.
-  const coverageGaps: Gap[] = [];
-  for (const page of run.pages) {
-    const missing = Object.entries(pageCoverage(page, run))
-      .filter(([name, there]) => !there && (model !== null || name !== "tabWalkWithFocusNarrow") && name !== "blockersClosed" && name !== "interactionProbe" && !name.startsWith("contrast"))
-      .map(([name]) => name);
-    if (missing.length > 0) coverageGaps.push({ check: "coverage", ...on(page), state: "default", missingNl: `Voor deze pagina ontbreken metingen van de veegronde: ${missing.join(", ")}. Draai collect opnieuw.`, measured: { missing }, fixedBy: "sweep" });
-    const withoutContrast = Object.entries(pageCoverage(page, run)).filter(([name, there]) => !there && name.startsWith("contrast")).map(([name]) => name);
-    if (run.contrast && withoutContrast.length > 0) coverageGaps.push({ check: "coverage", ...on(page), state: "default", missingNl: `Voor deze pagina ontbreekt de contrastmeting in licht of donker, in het standaardvenster of op 320 pixels breed (${withoutContrast.join(", ")}). Draai contrast opnieuw.`, measured: { missing: withoutContrast }, fixedBy: "sweep" });
-  }
-  for (const state of run.siteStates?.states ?? []) {
-    if (!state.reached) continue;
-    // A state that did not open a second time, with the wider spacing or on the dark scheme, was tried: that is told, and running the sweep again does not change it.
-    const triedInVain = (name: string): boolean => (state.variantsNotReached ?? []).some((entry) => name.startsWith(entry.variant));
-    const owed = Object.entries(stateCoverage(state, run)).filter(([name, there]) => !there && name !== "singleKeys" && !triedInVain(name)).map(([name]) => name);
-    const missing = [...["screenshot", "engines", "facts", "tabwalk"].filter((name) => !state.files[name]), ...owed.filter((name) => name !== "visibleTextAndNames")];
-    if (missing.length > 0) coverageGaps.push({ check: "coverage", page: null, url: state.url, state: state.id, missingNl: `In deze toestand ontbreken metingen: ${missing.join(", ")}. Draai collect opnieuw.`, measured: { missing }, fixedBy: "sweep" });
-    // A component that did not open on one of its page types: the recipe or the postcondition does not hold there, or the component is not on
-    // that page type. Either way the model is wrong for that page type, so it goes back to the explorer, who can also accept it as how the site is.
-    for (const row of (state.perPageType ?? []).filter((entry) => !entry.reached)) coverageGaps.push({ check: NOT_OPENED_ON_PAGE_TYPE, page: run.pages.find((page) => page.item.url === row.url)?.label ?? null, url: row.url, state: state.id, component: state.modelId, missingNl: `Het onderdeel ging op het paginatype "${row.pageType}" niet open in een staand venster: ${row.reasonNl ?? "geen reden vastgelegd"}. Voor dat paginatype is het geopende onderdeel niet vastgelegd. ${notOpenedAdviceNl(row.reasonNl)}`, fixedBy: fixedByReason(row.reasonNl) });
-    for (const entry of state.variantsNotReached ?? []) warnings.push({ check: "state-not-reopened", page: null, url: state.url, state: state.id, missingNl: `De toestand ging geen tweede keer open voor ${entry.variant}: ${entry.reasonNl ?? "geen reden vastgelegd"}. Die meting ontbreekt voor deze toestand.` });
-  }
+  // 3c. What the sweep owes for every page and every state of the site model: the gaps of the gate's `coverage`
+  // check, from the same definition `tasks` refuses on (#765).
+  const swept = sweepCoverageGaps(run);
+  const coverageGaps: Gap[] = [...swept.coverage];
+  // These warnings used to be interleaved with the Tab warning below. Nothing reads their order: gate.json only counts
+  // them, and the review skips a state by its check. They come as one block because `tasks` shares this definition.
+  warnings.push(...swept.warnings);
+  limitations.push(...swept.limitations);
   // The Tab walk in the narrow window, next to what there is to reach there. A warning: the walk in the default window decides whether the evidence is enough.
   for (const page of run.pages) {
     if (!page.tabwalkNarrow || !page.narrow) continue;
@@ -336,44 +312,6 @@ export function gateChecks(run: RunData): { checks: Check[]; gaps: Gap[]; warnin
     const share = expected.filter((element) => stops.has(where(element))).length / expected.length;
     if (share < MIN_TAB_REACH) warnings.push({ check: "tab-reach-narrow", ...on(page), state: "default", missingNl: `In het smalle venster bereikte de Tab-proef ${percent(share)} van de ${expected.length} links en bedieningselementen (${stops.size} stops, uitkomst ${page.tabwalkNarrow.outcome}).` });
   }
-  // A document of the sample without facts was never fetched: the judges would see only its link.
-  const unmeasured = (run.documents ?? []).filter((document) => document.facts === null);
-  if (unmeasured.length > 0) coverageGaps.push({ check: "coverage", page: null, url: null, state: "default", missingNl: `Van ${unmeasured.length === 1 ? "1 document" : `${unmeasured.length} documenten`} in de steekproef is niets gemeten (${unmeasured.map((document) => document.label).join(", ")}), dus de beoordelaars zouden alleen de link zien. Draai documents.`, measured: { missing: unmeasured.map((document) => document.label) }, fixedBy: "sweep" });
-  // A document that ran into a limit of loep is not read, which is no property of the site: a verdict "voldoet" on a criterion for documents does not hold for it (#612).
-  for (const document of (run.documents ?? []).filter((entry) => entry.facts?.status === "failed" && entry.facts.limit !== undefined)) {
-    const facts = document.facts!;
-    const notHeldNl = `Een uitkomst "voldoet" bij een criterium dat ook voor documenten geldt, geldt niet voor dit document.`;
-    const place = { check: "document-limit", page: document.label, url: document.item.url, state: "default", measured: { limit: facts.limit, reasonNl: facts.reasonNl } };
-    if (facts.limit === "time") coverageGaps.push({ ...place, missingNl: `Het document kwam niet binnen de tijd binnen en is niet ingelezen. Draai documents opnieuw: dat haalt het nog een keer op.`, fixedBy: "sweep", limitationNl: `Het document kwam ook bij een nieuwe poging niet binnen de tijd binnen en is niet ingelezen. ${notHeldNl}` });
-    else limitations.push({ ...place, missingNl: `Het document is te groot voor loep en is niet ingelezen (${facts.reasonNl}). ${notHeldNl}` });
-  }
-  // The single keys in the states of the model belong to the interaction probe.
-  if (model && run.siteStates && run.states) {
-    const inStates = run.states.singleKeys?.states;
-    if (inStates === undefined) coverageGaps.push({ check: "coverage", page: null, url: null, state: "default", missingNl: "De toetsenproef is niet gedaan in de toestanden van het sitemodel. Draai states opnieuw.", fixedBy: "sweep" });
-    for (const row of inStates ?? []) {
-      const state = run.siteStates.states.find((entry) => entry.id === row.state);
-      if (!row.examined && state?.reached) warnings.push({ check: "keys-not-pressed-in-state", page: null, url: state.url, state: row.state, missingNl: `In deze toestand zijn geen losse toetsen ingedrukt: ${row.reasonNl ?? "geen reden vastgelegd"}.` });
-    }
-  }
-  // The pointer probes in the narrow window and in the states of the model belong to the interaction probe too.
-  if (model && run.siteStates && run.states) {
-    const hoverCoverage = run.states.hoverCoverage;
-    const pressCoverage = run.states.downEventCoverage;
-    if (hoverCoverage?.kinds === undefined) coverageGaps.push({ check: "coverage", page: null, url: null, state: "default", missingNl: "De proef met aanwijzen en focus is niet per soort bedieningselement gedaan, zodat niet vaststaat dat elke soort is onderzocht. Draai states opnieuw.", fixedBy: "sweep" });
-    if (hoverCoverage?.narrowPages === undefined || pressCoverage?.narrowPages === undefined) coverageGaps.push({ check: "coverage", page: null, url: null, state: "default", missingNl: "De proeven met aanwijzen en met indrukken zijn niet gedaan in het smalle venster. Draai states opnieuw.", fixedBy: "sweep" });
-    if (hoverCoverage?.states === undefined || pressCoverage?.states === undefined) coverageGaps.push({ check: "coverage", page: null, url: null, state: "default", missingNl: "De proeven met aanwijzen en met indrukken zijn niet gedaan in de toestanden van het sitemodel. Draai states opnieuw.", fixedBy: "sweep" });
-    for (const [probeNl, rows] of [["aangewezen", hoverCoverage?.states ?? []], ["ingedrukt", pressCoverage?.states ?? []]] as const) {
-      for (const row of rows) {
-        const state = run.siteStates.states.find((entry) => entry.id === row.state);
-        if (!row.examined && state?.reached) warnings.push({ check: "pointer-not-probed-in-state", page: null, url: state.url, state: row.state, missingNl: `In deze toestand is niet elk bedieningselement ${probeNl}: ${row.reasonNl ?? "geen reden vastgelegd"}.` });
-      }
-    }
-  }
-  const pressLeftOut = run.states?.downEventCoverage?.notExamined ?? 0;
-  if (pressLeftOut > 0) warnings.push({ check: "press-probe-limit", page: null, url: null, state: "default", missingNl: `De indrukproef heeft ${pressLeftOut} soorten bedieningselementen niet onderzocht (grens van ${run.states!.downEventCoverage!.limit}); het dossier noemt voorbeelden.` });
-  const hoverLeftOut = run.states?.hoverCoverage?.notExamined ?? 0;
-  if (hoverLeftOut > 0) warnings.push({ check: "hover-probe-limit", page: null, url: null, state: "default", missingNl: `De proef met aanwijzen en focus heeft ${hoverLeftOut} ${run.states!.hoverCoverage!.kinds === undefined ? "bedieningselementen" : "soorten bedieningselementen"} niet onderzocht (grens van ${run.states!.hoverCoverage!.limit}); het dossier noemt voorbeelden.` });
   add("coverage", coverageGaps, "elke pagina en elke toestand heeft de metingen die de veegronde moet leveren");
 
   // 4. Walks that ended in a trap.
@@ -456,12 +394,8 @@ export function gateChecks(run: RunData): { checks: Check[]; gaps: Gap[]; warnin
   }
   add("page-resource-not-loaded", pageNotLoadedGaps, "elke pagina is gemeten met de stylesheets en scripts van de site zelf");
 
-  // 5. The sweep itself must be complete.
-  const incomplete: Gap[] = [];
-  if (!run.states) incomplete.push({ check: "sweep-complete", page: null, url: null, state: "default", missingNl: "De interactieproef (states) heeft niet gedraaid.", fixedBy: "sweep" });
-  if (!run.contrast) incomplete.push({ check: "sweep-complete", page: null, url: null, state: "default", missingNl: "De contrastmeting (contrast) heeft niet gedraaid.", fixedBy: "sweep" });
-  if (model && !run.siteStates) incomplete.push({ check: "sweep-complete", page: null, url: null, state: "default", missingNl: "Er is een sitemodel, maar de toestanden daaruit zijn niet vastgelegd; draai collect opnieuw.", fixedBy: "sweep" });
-  add("sweep-complete", incomplete, "collect, contrast en states hebben gedraaid");
+  // 5. The sweep itself must be complete, from the same definition `tasks` refuses on (#765).
+  add("sweep-complete", sweepRun.sweepComplete, "collect, contrast en states hebben gedraaid");
   for (const skipped of run.states?.skipped ?? []) {
     const page = run.pages.find((entry) => entry.label === skipped.page);
     warnings.push({ check: "step-skipped", page: skipped.page, url: page?.item.url ?? null, state: "default", missingNl: `Een stap van de interactieproef is niet afgemaakt: ${skipped.step}.` });

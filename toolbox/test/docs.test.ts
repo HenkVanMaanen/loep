@@ -12,9 +12,11 @@ import { briefPending, BUDGETS, FREE_STALLED_SESSIONS, INSTRUMENT_FLOW, loadInst
 import { CEILINGS, EXTENSION, MEASURED_USE, REFERENCE_SITE_SIZE, WALK_STATES } from "../src/lib/budget.ts";
 import { FINISH_FACTOR, LOOK_COMMANDS, MEASURE_COMMANDS, NOT_SENT, openPoint, SESSION_COMMANDS } from "../src/lib/verdict.ts";
 import { voiceoverWarningNl } from "../src/lib/voiceover.ts";
+import { sweepIncompleteNl } from "../src/lib/sweep-coverage.ts";
 import { writeBudgetsNl } from "../src/lib/writes.ts";
 import { SESSION_MANAGEMENT } from "../src/session/client.ts";
 import { DEFAULT_DAEMON_LIMITS } from "../src/session/safety.ts";
+import { coveredPage, coveredRun } from "./fixtures/covered-run.ts";
 
 // The descriptions drifted away from the code once. This test guards the part a script can
 // see: the commands and tasks a description names exist, every command is described, every
@@ -343,6 +345,10 @@ interface WorkflowState {
   sendingLow?: string;
   /** What pending says when the virtual Mac is set up but VoiceOver does not read. */
   voiceover?: string;
+  /** What pending says while the sweep of the round is not complete (#765). */
+  sweepIncomplete?: string;
+  /** What a stand reports when a command failed and it fills `error`, or what it says in its answer. */
+  note?: string;
   /** Per task (`judges:1.4.3`) the sessions that did work and stopped without a result and now count as an attempt (#751). */
   stalled?: Record<string, number>;
 }
@@ -375,7 +381,7 @@ interface WorkflowResult {
  * "site" is an agent that heard from its session that the site has an outage, and says so; "fine" is an agent
  * that did its task and says in its report that the site had no outage.
  */
-async function runWorkflow(atOnce: number | undefined, states: WorkflowState[], seconds: (task: string) => number = () => 0.002, models?: unknown, extra: { toolbox?: FakeToolbox; trouble?: (what: string, call: number) => "throw" | "null" | "site" | "fine" | undefined } = {}) {
+async function runWorkflow(atOnce: number | undefined, states: WorkflowState[], seconds: (task: string) => number = () => 0.002, models?: unknown, extra: { toolbox?: FakeToolbox; standError?: string; trouble?: (what: string, call: number) => "throw" | "null" | "site" | "fine" | undefined } = {}) {
   const AsyncFunction = Object.getPrototypeOf(async () => undefined).constructor as new (...names: string[]) => (...values: unknown[]) => Promise<WorkflowResult>;
   const script = new AsyncFunction("args", "agent", "parallel", "log", read("skills/nldd-a11y-audit/onderzoek.workflow.js").replace(/^export const meta/m, "const meta"));
   const toolbox = extra.toolbox ?? { attempts: {}, skips: [] };
@@ -392,6 +398,7 @@ async function runWorkflow(atOnce: number | undefined, states: WorkflowState[], 
     calls++;
     if (options.phase === "Stand") {
       stands.push(prompt);
+      if (extra.standError) throw new Error(extra.standError);
       const trouble = extra.trouble?.("stand", calls);
       if (trouble === "throw") throw new Error(QUOTA);
       if (trouble === "null") return null;
@@ -410,7 +417,7 @@ async function runWorkflow(atOnce: number | undefined, states: WorkflowState[], 
         (state[phase] ?? [])
           .filter((id) => !toolbox.skips.includes(`${phase}:${id}`))
           .map((id) => ({ id, attempts: toolbox.attempts[`${phase}:${id}`] ?? 0, ...(state.stalled?.[`${phase}:${id}`] ? { stalled: state.stalled[`${phase}:${id}`] } : {}) }));
-      return { phase: state.phase, walks: open("walks"), judges: open("judges"), verifiers: open("verifiers"), finishers: open("finishers"), ...(state.siteOutage ? { siteOutage: state.siteOutage } : {}), ...(state.sitePause ? { sitePause: state.sitePause } : {}), ...(state.again ? { again: state.again } : {}), ...(state.sendingLow ? { sendingLow: state.sendingLow } : {}), ...(state.voiceover ? { voiceover: state.voiceover } : {}) };
+      return { phase: state.phase, walks: open("walks"), judges: open("judges"), verifiers: open("verifiers"), finishers: open("finishers"), ...(state.siteOutage ? { siteOutage: state.siteOutage } : {}), ...(state.sitePause ? { sitePause: state.sitePause } : {}), ...(state.again ? { again: state.again } : {}), ...(state.sendingLow ? { sendingLow: state.sendingLow } : {}), ...(state.voiceover ? { voiceover: state.voiceover } : {}), ...(state.sweepIncomplete ? { sweepIncomplete: state.sweepIncomplete } : {}), ...(state.note ? { note: state.note } : {}) };
     }
     const task = /Lees het bestand (\S+)/.exec(prompt)![1]!;
     events.push({ task, what: "start" });
@@ -667,6 +674,33 @@ test("a pause after a 429 pauses the workflow as well: no agent starts while the
     assert.equal(flow.result.paused, null, `${JSON.stringify(filler)} pauses nothing`);
     assert.equal(flow.result.last, "done");
   }
+});
+
+test("tasks that refuses on an unfinished sweep pauses the workflow before any agent starts", async () => {
+  // The exact words tasks writes for a run whose interaction probe did not run, so a reworded message breaks this test too.
+  const said = `tasks: ${sweepIncompleteNl(coveredRun([coveredPage("P1", "https://www.example.nl/")], { states: null }))!}. Een beoordeling op de metingen van nu zou vervallen zodra de veegronde iets schrijft`;
+  const paused = await runWorkflow(3, [], undefined, undefined, { standError: said });
+  assert.equal(paused.events.length, 0, "no agent starts");
+  assert.equal(paused.result.paused, `de veegronde van deze ronde is nog niet af, run gepauzeerd; draai sweep af en start de werkstroom opnieuw (stand 1: ${said})`);
+  assert.equal(paused.result.last, "veegronde");
+  assert.deepEqual(paused.result.history.map((entry) => entry.phase), ["veegronde"]);
+  // The refusal reaches the workflow as the error of the stand because tasks runs before pending.
+  const prompt = paused.stands[0]!;
+  assert.ok(prompt.indexOf("audit tasks --run RUN") < prompt.indexOf("audit pending --run RUN --brief"), "tasks runs before pending");
+  assert.match(prompt, /sweepIncomplete/, "the stand is told to pass the field on");
+  // A stand that follows its prompt reports a failing command as phase "error" with the message in note, not as an exception.
+  const reported = `loep: ${sweepIncompleteNl(coveredRun([coveredPage("P1", "https://www.example.nl/")], { states: null }))!}`;
+  const answered = await runWorkflow(3, [{ phase: "error", note: reported }]);
+  assert.equal(answered.events.length, 0, "no agent starts");
+  assert.equal(answered.result.paused, `de veegronde van deze ronde is nog niet af, run gepauzeerd; draai sweep af en start de werkstroom opnieuw (stand 1: ${reported})`);
+  assert.equal(answered.result.last, "veegronde");
+  assert.deepEqual(answered.result.history.map((entry) => entry.phase), ["veegronde"]);
+  // `pending` names it as a field of its own; a workflow that reads it waits as well.
+  const field = await runWorkflow(3, [{ phase: "walks", sweepIncomplete: reported.slice("loep: ".length) }]);
+  assert.equal(field.events.length, 0, "no agent starts");
+  assert.equal(field.result.paused, `de veegronde van deze ronde is nog niet af, run gepauzeerd; draai sweep af en start de werkstroom opnieuw (stand 1: ${reported.slice("loep: ".length)})`);
+  assert.equal(field.result.last, "veegronde");
+  assert.deepEqual(field.result.history.map((entry) => entry.phase), ["veegronde"]);
 });
 
 test("a workflow started again after a pause goes on with the attempts the run holds", async () => {
