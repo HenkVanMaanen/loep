@@ -78,6 +78,40 @@ export const writeOriginsOf = (permission: Pick<WritePermission, "origin" | "als
 /** The origins of a permission for in a sentence. */
 export const writeOriginsNl = (permission: Pick<WritePermission, "origin" | "alsoOrigins" | "alsoGrants">): string => writeOriginsOf(permission).join(" en ");
 
+const SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+/** Host and port of an address, without scheme or path, and without the default port of its scheme: `127.0.0.1:80` is `127.0.0.1`. */
+export const hostKey = (url: URL): string => url.host.replace(/:(?:80|443)$/, "").toLowerCase();
+
+/**
+ * The origin of the permission that a request address of the site model falls under, or null.
+ * The model names host and path, without a scheme, while an origin is granted as a URL. An
+ * address with a scheme is compared as the browser sends it, origin and all; a scheme-less one
+ * is compared on host and port, with a default port left out. A request to an origin the run
+ * may send to is not held back, whatever a model from a round without that right says (#724).
+ */
+export function writeOriginForAddress(permission: WritePermission | null | undefined, address: string): string | null {
+  if (!permission) return null;
+  const text = address.trim();
+  const withScheme = SCHEME.test(text);
+  let wanted: string;
+  try {
+    const url = new URL(withScheme ? text : `https://${text.replace(/^\/+/, "")}`);
+    wanted = withScheme ? url.origin : hostKey(url);
+  } catch {
+    return null;
+  }
+  for (const origin of writeOriginsOf(permission)) {
+    try {
+      const granted = new URL(origin);
+      if ((withScheme ? granted.origin : hostKey(granted)) === wanted) return origin;
+    } catch {
+      // An origin of the manifest that is no address covers nothing.
+    }
+  }
+  return null;
+}
+
 /** The origin of an address as a write to it is counted: a socket by its http(s) twin. Null for what is no address. */
 function writeOriginOf(url: string): string | null {
   try {
@@ -519,6 +553,15 @@ function readLog(runDir: string): PassedWrite[] {
         return [];
       }
     });
+}
+
+/**
+ * The writes the run sent, from its log (`writes.jsonl`): method, path, and the origin in a run
+ * with more than one grant. The log stays in the run, also when the observations of an earlier
+ * round are not there any more, so a request the run sent can be shown without a session.
+ */
+export function writesSentForRun(runDir: string): PassedWrite[] {
+  return readLog(runDir);
 }
 
 function readQueue(runDir: string): Ticket[] {
