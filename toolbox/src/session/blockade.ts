@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson } from "../lib/canonical.ts";
+import { loginCookieHeader, loginForRun } from "../lib/login.ts";
 import { siteOrigins, type OriginSource } from "../lib/origins.ts";
 import { runSlowedBy429, slowRunAfter429, type Slowable } from "../lib/pace.ts";
 import { trialFetch } from "../lib/writes.ts";
@@ -11,14 +12,25 @@ export interface BlockadeEntry {
   /**
    * `429`: the site answered "too many requests". `failures`: navigations to it failed again and again while other origins loaded.
    * `outage`: navigations to it failed again and again and nothing else of the site loaded meanwhile: the site, or the connection of this machine, is down.
+   * `refused`: the site answered navigations with 401 or 403 after it had served pages: a firewall or bot filter refuses the run.
    */
-  reason: "429" | "failures" | "outage";
+  reason: "429" | "failures" | "outage" | "refused";
   at: string;
   /** Until when requests are refused: the pause of this entry. Null for the rest of the run, which only a 429 on a navigation causes, and only after the pauses together are spent. */
   until: string | null;
   /** The address that gave the answer or failed last. */
   url: string;
-  /** An outage only: when the site answered again. Until then an outage refuses after its pause too, while one request asks whether the site is back. */
+  /** A refusal only: the status the site answered with last. */
+  status?: number;
+  /**
+   * A refusal only: the address the one request after the pause asks whether the site allows again. An
+   * address the origin served, or the page the person logged in on, never the refused address itself,
+   * which can be forbidden for good, and for a run with a login is asked with its session.
+   */
+  probeUrl?: string;
+  /** A refusal only, and only when it is true: the run works with a login, so the refusal can also be that session that ran out. */
+  withLogin?: boolean;
+  /** An outage or a refusal only: when the site answered again. Until then it refuses after its pause too, while one request asks whether the site is back. */
   back?: string;
   /** A 429 only, and only when it is false: the answer came on a file of a page, not on the page itself, so it pauses and never ends the run. */
   navigation?: boolean;
@@ -36,6 +48,20 @@ export interface BlockadeEntry {
 export const BLOCKADES_FILE = "blockades.json";
 /** Navigations to one origin that may fail in a row before it is left alone: for a pause when another origin of the site loads meanwhile, and as an outage when nothing else does. */
 export const MAX_FAILED_NAVIGATIONS = 3;
+/**
+ * Navigations on different addresses of one origin that may be refused with 401 or 403 before it counts as a blockade.
+ * One 403 on one address can be a page that is honestly forbidden; two after the origin served pages is a firewall.
+ */
+export const MAX_REFUSED_NAVIGATIONS = 2;
+/** Statuses that say the server refused the visit rather than served a page: 401 (login) and 403 (a firewall or bot filter). */
+export const REFUSAL_STATUSES = new Set([401, 403]);
+/** A refusal page is short, as a firewall or CDN error page is; a full page of the site itself is longer than this. */
+export const REFUSAL_PAGE_BYTES = 16_384;
+/**
+ * How often a refusal is paused before the origin is left alone for the rest of the run. A firewall that
+ * keeps refusing is no site to wait for; the gate then reports what stayed unmeasured, and the run can end.
+ */
+export const MAX_REFUSAL_PAUSES = 4;
 /**
  * The default of `pause()`, and what a file of a page gets after the pauses of an hour are spent: a minute, so a page
  * still gets the rest of its files without waiting five minutes for one of them.
@@ -76,6 +102,51 @@ const probeSite: Probe = async (url) => {
   }
 };
 
+/**
+ * The headers of the one request after the pause of a refusal: a plain fetch announces itself as Node,
+ * and a firewall that looks at the visitor refuses that again whatever the site allows the browser. The
+ * header says a Chromium as the sessions use; a test does not hold it to the version of the browser.
+ */
+const PROBE_HEADERS: Record<string, string> = {
+  "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+  accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+  "accept-language": "nl-NL,nl;q=0.9,en;q=0.8",
+};
+
+/**
+ * Whether the site allows the run again: any answer other than 401 or 403, and a login challenge
+ * counts as an answer; no answer or no connection is no. In a run with a login the request carries
+ * the session, as the request for a file does: without it every address behind the login refuses.
+ */
+const probeAllows: Probe = async (url) => {
+  try {
+    const cookie = loginCookieHeader(url);
+    const response = await trialFetch(url, { redirect: "manual", signal: AbortSignal.timeout(PROBE_SECONDS * 1000), headers: { ...PROBE_HEADERS, ...(cookie ? { cookie } : {}) } });
+    const status = response.status;
+    const challenge = response.headers.get("www-authenticate") !== null;
+    await response.body?.cancel();
+    return !REFUSAL_STATUSES.has(status) || challenge;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Whether an answer is a refusal page rather than a page of the site: 401 or 403 with a short document, as a
+ * firewall or CDN error page serves. A full page of the site, also when it answers 403, is no refusal page.
+ * Null when the answer names no length: the body has to say then.
+ */
+export function refusalPage(status: number, headers: Record<string, string>): boolean | null {
+  if (!REFUSAL_STATUSES.has(status)) return false;
+  // A login challenge is the site asking for credentials, not a firewall that refuses the visitor.
+  if (headers["www-authenticate"] !== undefined) return false;
+  const type = headers["content-type"] ?? "";
+  if (type !== "" && !/^(?:text\/html|text\/plain)\b/i.test(type)) return false;
+  if (headers["content-length"] === undefined) return null;
+  const length = Number(headers["content-length"]);
+  return !Number.isFinite(length) || length <= REFUSAL_PAGE_BYTES;
+}
+
 /** When an entry stops refusing, in milliseconds; null when it refuses for the rest of the run. A failures entry of an older run without an end ends one pause after it was noted. */
 export function endOf(entry: BlockadeEntry): number | null {
   if (entry.until !== null) return Date.parse(entry.until);
@@ -113,7 +184,9 @@ const whyNl = (entry: BlockadeEntry): string =>
     ? `${entry.origin} antwoordde om ${timeOfDay(entry.at)} met 429 (te veel verzoeken)`
     : entry.reason === "outage"
       ? `storing van de site: ${entry.origin} antwoordt niet, ${MAX_FAILED_NAVIGATIONS} navigaties op rij kregen geen antwoord of geen verbinding (de laatste om ${timeOfDay(entry.at)}) en in die tijd laadde niets anders van de site`
-      : `${MAX_FAILED_NAVIGATIONS} navigaties naar ${entry.origin} op rij mislukten (de laatste om ${timeOfDay(entry.at)}) terwijl andere adressen wel laadden`;
+      : entry.reason === "refused"
+        ? `${MAX_REFUSED_NAVIGATIONS} navigaties naar ${entry.origin} op rij werden geweigerd${entry.status === undefined ? "" : ` met ${entry.status}`} (de laatste om ${timeOfDay(entry.at)}), terwijl de site daar eerder pagina's gaf${entry.withLogin ? "; de run werkt met een inlog, dus dit kan ook een inlogsessie zijn die verlopen is" : ""}`
+        : `${MAX_FAILED_NAVIGATIONS} navigaties naar ${entry.origin} op rij mislukten (de laatste om ${timeOfDay(entry.at)}) terwijl andere adressen wel laadden`;
 
 /** What an agent does during an outage: it is no point "niet bereikbaar", and the task comes back. */
 export const OUTAGE_STOP_NL = 'Dit is geen "niet bereikbaar" en geen bevinding: meet niet verder, schrijf geen oordeel, stop je sessie en antwoord alleen met "storing van de site". De opdracht komt terug als de site weer antwoordt';
@@ -124,6 +197,8 @@ export function refusalNl(entry: BlockadeEntry): string {
   const end = endOf(entry);
   if (entry.reason === "outage" && end !== null && end <= Date.now()) return `${why}. De pauze is om: loep kijkt nu met één verzoek of de site terug is. Wacht een halve minuut en doe dit dan opnieuw`;
   if (entry.reason === "outage") return `${why}. Loep vraagt de site niets tot ${new Date(end!).toTimeString().slice(0, 8)} en kijkt dan met één verzoek of ze terug is. ${OUTAGE_STOP_NL}`;
+  if (entry.reason === "refused" && end !== null && end <= Date.now()) return `${why}. De pauze is om: loep kijkt nu met één verzoek of de site terug is. Wacht een halve minuut en doe dit dan opnieuw`;
+  if (entry.reason === "refused" && end !== null) return `${why}. De site weigert deze run: loep vraagt de site niets tot ${new Date(end).toTimeString().slice(0, 8)} en kijkt dan met één verzoek of ze terug is. Stop je sessie en antwoord alleen met "de site weigert deze run"${entry.withLogin ? "; laat een mens zo nodig opnieuw inloggen met loep audit login" : ""}`;
   if (end !== null && entry.reason === "failures") return `${why}; loep vraagt daar niets tot ${new Date(end).toTimeString().slice(0, 8)} en probeert het daarna opnieuw. Meet intussen wat zonder die site kan, en doe dit daarna opnieuw`;
   if (end !== null && entry.reason === "429") return `${why}; loep vraagt daar niets tot ${new Date(end).toTimeString().slice(0, 8)}, omdat de site om minder verkeer vroeg. Doe dit daarna opnieuw`;
   if (end !== null) return `${why}; loep vraagt daar niets tot ${new Date(end).toTimeString().slice(0, 8)}. Doe het daarna opnieuw`;
@@ -161,7 +236,22 @@ const pausedBeforeNl = (entry: BlockadeEntry): string => (entry.waited ? `${afte
 
 /** That an origin refused the evaluation for the rest of the run, and from when: for the evidence gate and the limitations of the evaluation. */
 export const refusedRunNl = (entry: BlockadeEntry): string =>
-  `${entry.origin} heeft verzoeken van het onderzoek geweigerd: ${entry.reason === "429" ? `de site antwoordde met 429 (te veel verzoeken)${pausedBeforeNl(entry)}` : `${MAX_FAILED_NAVIGATIONS} navigaties op rij mislukten terwijl andere adressen wel laadden`} op ${entry.at.slice(0, 10)} om ${timeOfDay(entry.at)}. Daarna is daar niets meer gevraagd; wat daarna nog gemeten moest worden, is niet gemeten.`;
+  entry.reason === "refused"
+    ? `de site weigert deze run: ${entry.origin} antwoordde op ${entry.at.slice(0, 10)} om ${timeOfDay(entry.at)} op ${MAX_REFUSED_NAVIGATIONS} navigaties op rij met ${entry.status ?? "401 of 403"} (een firewall of botfilter), nadat de site daar eerder pagina's gaf${entry.withLogin ? ". De run werkt met een inlog, dus dit kan ook een inlogsessie zijn die verlopen is; laat een mens opnieuw inloggen met loep audit login" : ""}. Daarna is daar niets meer gevraagd; wat daarna nog gemeten moest worden, is niet gemeten.`
+    : `${entry.origin} heeft verzoeken van het onderzoek geweigerd: ${entry.reason === "429" ? `de site antwoordde met 429 (te veel verzoeken)${pausedBeforeNl(entry)}` : `${MAX_FAILED_NAVIGATIONS} navigaties op rij mislukten terwijl andere adressen wel laadden`} op ${entry.at.slice(0, 10)} om ${timeOfDay(entry.at)}. Daarna is daar niets meer gevraagd; wat daarna nog gemeten moest worden, is niet gemeten.`;
+
+/**
+ * The newest entry of each origin. A later entry means loep asked the origin again and got an answer, so an
+ * older lasting refusal no longer says the origin is given up: from then on the newest entry decides (#585).
+ */
+export function newestPerOrigin(entries: readonly BlockadeEntry[]): Set<BlockadeEntry> {
+  const latest = new Map<string, BlockadeEntry>();
+  for (const entry of entries) {
+    const known = latest.get(entry.origin);
+    if (!known || entry.at > known.at) latest.set(entry.origin, entry);
+  }
+  return new Set(latest.values());
+}
 
 /** One line per origin for the limitations of the evaluation: that the site stopped answering, and from when. */
 export function blockadesNl(runDir: string): string[] {
@@ -169,10 +259,16 @@ export function blockadesNl(runDir: string): string[] {
   const paused = new Map<string, number>();
   const failing = new Map<string, number>();
   const down = new Map<string, BlockadeEntry[]>();
-  for (const entry of readBlockades(runDir)) {
-    if (isLasting(entry)) lasting.set(entry.origin, lasting.get(entry.origin) ?? entry);
+  const refused = new Map<string, BlockadeEntry[]>();
+  const entries = readBlockades(runDir);
+  const newest = newestPerOrigin(entries);
+  for (const entry of entries) {
+    // A lasting refusal that the site allowed again after a new login, or that a newer refusal superseded, is no lasting
+    // one: it falls in with the refusals below.
+    if (isLasting(entry) && !entry.back && (entry.reason !== "refused" || newest.has(entry))) lasting.set(entry.origin, lasting.get(entry.origin) ?? entry);
     else if (entry.reason === "failures") failing.set(entry.origin, (failing.get(entry.origin) ?? 0) + 1);
     else if (entry.reason === "outage") down.set(entry.origin, [...(down.get(entry.origin) ?? []), entry]);
+    else if (entry.reason === "refused") refused.set(entry.origin, [...(refused.get(entry.origin) ?? []), entry]);
     else paused.set(entry.origin, (paused.get(entry.origin) ?? 0) + 1);
   }
   const times = (count: number): string => (count === 1 ? "één keer" : `${count} keer`);
@@ -183,6 +279,12 @@ export function blockadesNl(runDir: string): string[] {
     ...[...down.entries()].filter(([origin]) => !lasting.has(origin)).map(([origin, entries]) => {
       const back = entries.filter((entry) => entry.back).at(-1)?.back;
       return `${origin} had een storing: de site antwoordde niet vanaf ${entries[0]!.at.slice(0, 10)} om ${timeOfDay(entries[0]!.at)}, en het onderzoek wachtte ${times(entries.length)} een pauze af${back ? `; de site antwoordde weer om ${timeOfDay(back)}` : ""}. In die tijd is daar niets gevraagd.`;
+    }),
+    ...[...refused.entries()].filter(([origin]) => !lasting.has(origin)).map(([origin, entries]) => {
+      const back = entries.filter((entry) => entry.back).at(-1)?.back;
+      const statuses = [...new Set(entries.map((entry) => entry.status).filter((status): status is number => status !== undefined))];
+      const withWhat = statuses.length > 0 ? ` met ${statuses.join(" en ")}` : "";
+      return `${origin} weigerde ${times(entries.length)} de verzoeken van het onderzoek${withWhat} (een firewall of botfilter)${back ? `; de site liet ze om ${timeOfDay(back)} weer toe` : ""}. Wat in die tijd niet kon worden gemeten, staat bij het criterium als niet bereikbaar.`;
     }),
   ];
 }
@@ -199,6 +301,57 @@ export async function siteOutageNl(runDir: string, probe?: Probe): Promise<strin
   const since = down.map((entry) => blockade.outageSince(entry.origin)!).sort()[0]!;
   const until = down.map((entry) => entry.until!).sort().at(-1)!;
   return `storing van de site: ${down.map((entry) => entry.origin).join(", ")} antwoordt sinds ${since.slice(0, 10)} ${timeOfDay(since)} niet (geen antwoord of geen verbinding). loep vraagt de site niets tot ${new Date(until).toTimeString().slice(0, 8)} en kijkt dan met één verzoek of ze terug is. Start geen agents en draai pending na die tijd opnieuw`;
+}
+
+/**
+ * What `pending` says while the site refuses the run and loep still waits for it: 401 or 403 on
+ * navigations after it served pages, and one request after the pause has not yet found it allows
+ * again. No agent starts until then. A refusal of an embedded window of another party is no refusal
+ * of the run: only origins of the site count, as for an outage. Null when the site allows the run, as
+ * far as the run knows, and for an origin loep gave up on: `siteGivenUpNl` says that.
+ */
+export async function siteRefusalNl(runDir: string, probe?: Probe): Promise<string | null> {
+  if (!existsSync(join(runDir, BLOCKADES_FILE))) return null;
+  const blockade = new Blockade(runDir, Date.now, probeSite, probe);
+  const refusing = (await blockade.refusals()).filter((entry) => endOf(entry) !== null);
+  if (refusing.length === 0) return null;
+  const since = refusing.map((entry) => entry.at).sort()[0]!;
+  const origins = [...new Set(refusing.map((entry) => entry.origin))].join(", ");
+  const statuses = [...new Set(refusing.map((entry) => entry.status).filter((status): status is number => status !== undefined))];
+  const withWhat = `de verzoeken van het onderzoek met ${statuses.length > 0 ? statuses.join(" en ") : "401 of 403"} (een firewall of botfilter)`;
+  const loginNl = refusing.some((entry) => entry.withLogin) ? " Dit kan ook een inlogsessie zijn die verlopen is: laat een mens dan opnieuw inloggen met loep audit login en draai pending daarna opnieuw." : "";
+  const until = Math.max(...refusing.map((entry) => endOf(entry)!));
+  return `de site weigert deze run: ${origins} weigert sinds ${since.slice(0, 10)} ${timeOfDay(since)} ${withWhat}. loep vraagt de site niets tot ${new Date(until).toTimeString().slice(0, 8)} en kijkt dan met één verzoek of ze terug is. Start geen agents en draai pending na die tijd opnieuw${loginNl}`;
+}
+
+/** The origins of the site whose last refusal is a lasting one, the entry that gave the origin up. */
+export function lastingRefusals(runDir: string): BlockadeEntry[] {
+  const own = originsOfSite(runDir);
+  const latest = new Map<string, BlockadeEntry>();
+  for (const entry of readBlockades(runDir)) {
+    if (entry.reason !== "refused" || (own !== null && !own.has(entry.origin))) continue;
+    const known = latest.get(entry.origin);
+    if (!known || entry.at > known.at) latest.set(entry.origin, entry);
+  }
+  // A pause after the lasting entry, or an answer after a new login, says the origin is not given up (yet).
+  return [...latest.values()].filter((entry) => isLasting(entry) && !entry.back);
+}
+
+/**
+ * What `pending` says when loep gave up on an origin that keeps refusing after every pause: the run
+ * cannot go on there, so waiting for the site again makes no sense. The workflow ends and the gate
+ * and the report say what stayed unmeasured. Null while the site allows the run or is still on a
+ * pause: `siteRefusalNl` says that.
+ */
+export function siteGivenUpNl(runDir: string): string | null {
+  const given = lastingRefusals(runDir);
+  if (given.length === 0) return null;
+  const since = given.map((entry) => entry.at).sort()[0]!;
+  const origins = given.map((entry) => entry.origin).join(", ");
+  const statuses = [...new Set(given.map((entry) => entry.status).filter((status): status is number => status !== undefined))];
+  const withWhat = `de verzoeken van het onderzoek met ${statuses.length > 0 ? statuses.join(" en ") : "401 of 403"} (een firewall of botfilter)`;
+  const loginNl = given.some((entry) => entry.withLogin) ? " Dit kan ook een inlogsessie zijn die verlopen is: laat een mens dan opnieuw inloggen met loep audit login en draai pending daarna opnieuw." : "";
+  return `de site weigert deze run: ${origins} weigert sinds ${since.slice(0, 10)} ${timeOfDay(since)} ${withWhat}. loep heeft na ${MAX_REFUSAL_PAUSES} pauzes opgegeven: wat daarna nog gemeten moest worden, is niet gemeten, en de run kan hier niet verder${loginNl}`;
 }
 
 /**
@@ -220,8 +373,9 @@ export function sitePauseNl(runDir: string, now = Date.now()): string | null {
 /**
  * The origins of the site that the session process stops asking anything: after a 429 (for a pause,
  * or for the rest of the run when the pauses are spent), for a pause after navigations to one origin
- * failed again and again while another origin loaded, and during an outage: navigations failed again
- * and again and nothing else loaded. An outage pauses longer each time, and after each pause one
+ * failed again and again while another origin loaded, during an outage: navigations failed again
+ * and again and nothing else loaded, and after a firewall refused navigations with 401 or 403: the
+ * site refuses the run. An outage and a refusal pause longer each time, and after each pause one
  * request asks whether the site is back; until it answers, everything stays refused.
  * Shared by every session of the process, and kept in the run, so a new process goes on refusing.
  */
@@ -229,11 +383,16 @@ export class Blockade {
   private readonly runDir: string;
   private readonly now: () => number;
   private readonly probe: Probe;
+  private readonly refusalProbe: Probe;
   private readonly entries: BlockadeEntry[] = [];
   private readonly failures = new Map<string, { count: number; since: number }>();
   /** When each origin last loaded a navigation. */
   private readonly loadedOrigins = new Map<string, number>();
-  /** The one request per origin that asks whether the site is back after the pause of an outage. */
+  /** The address each origin last served: what the one request after the pause of a refusal asks. */
+  private readonly servedUrls = new Map<string, string>();
+  /** The addresses of each origin that were refused since it last loaded a page: two different ones are a blockade. */
+  private readonly refusedUrls = new Map<string, Set<string>>();
+  /** The one request per origin that asks whether the site is back after the pause of an outage or a refusal. */
   private readonly probing = new Map<string, Promise<void>>();
   /** What spaces the navigations of this process, so that a 429 can make it go slower (#749). */
   private readonly slowables = new Set<Slowable>();
@@ -244,12 +403,37 @@ export class Blockade {
   /** The origins of the site, from the inventory; null without one. An embedded frame of another party can fail, but that is no outage of the site. */
   private readonly ownOrigins: Set<string> | null;
 
-  constructor(runDir: string, now: () => number = Date.now, probe: Probe = probeSite) {
+  constructor(runDir: string, now: () => number = Date.now, probe: Probe = probeSite, refusalProbe: Probe = probeAllows) {
     this.runDir = runDir;
     this.now = now;
     this.probe = probe;
+    this.refusalProbe = refusalProbe;
     this.ownOrigins = originsOfSite(runDir);
+    this.inventoryPages();
     this.sync();
+  }
+
+  /**
+   * The origins that served a page before this process started: what the inventory of the run saw. So a
+   * firewall is recognised also by a process that began after it started refusing. Their time is 0 and
+   * not now: such a page did not load in this process while another origin was failing.
+   */
+  private inventoryPages(): void {
+    const path = join(this.runDir, "inventory.json");
+    if (!existsSync(path)) return;
+    try {
+      const inventory = JSON.parse(readFileSync(path, "utf8")) as { pages?: { url: string; status: number | null }[] };
+      for (const page of inventory.pages ?? []) {
+        if (page.status === null || page.status < 200 || page.status >= 400) continue;
+        const origin = originOf(page.url);
+        if (origin && !this.loadedOrigins.has(origin)) {
+          this.loadedOrigins.set(origin, 0);
+          this.servedUrls.set(origin, page.url);
+        }
+      }
+    } catch {
+      // A run without a readable inventory has no earlier pages; the process still learns from what it loads.
+    }
   }
 
   /** Whether an outage of this origin is one of the site: always without an inventory. */
@@ -307,49 +491,75 @@ export class Blockade {
 
   /** The outage entries of an origin since it last answered again, oldest first. */
   private outageOf(origin: string): BlockadeEntry[] {
-    const outages = this.entries.filter((entry) => entry.origin === origin && entry.reason === "outage").sort((a, b) => a.at.localeCompare(b.at));
-    return outages.slice(outages.findLastIndex((entry) => entry.back) + 1);
+    return this.pausesOf(origin, "outage");
   }
 
-  /** The entry that refuses a request to this address now, or null. After the pause of an outage this starts the one request that asks whether the site is back. */
+  /** The refusal entries of an origin since it last allowed the run again, oldest first. */
+  private refusalOf(origin: string): BlockadeEntry[] {
+    return this.pausesOf(origin, "refused");
+  }
+
+  /** The entries of one kind for an origin since it last answered again, oldest first. */
+  private pausesOf(origin: string, reason: "outage" | "refused"): BlockadeEntry[] {
+    const pauses = this.entries.filter((entry) => entry.origin === origin && entry.reason === reason).sort((a, b) => a.at.localeCompare(b.at));
+    return pauses.slice(pauses.findLastIndex((entry) => entry.back) + 1);
+  }
+
+  /** The entry that refuses a request to this address now, or null. After the pause of an outage or a refusal this starts the one request that asks whether the site is back. */
   refuses(url: string): BlockadeEntry | null {
     const origin = originOf(url);
     if (!origin) return null;
     this.sync();
     const now = this.now();
-    const refusing = this.entries.find((entry) => {
+    const active = this.entries.filter((entry) => {
       const end = endOf(entry);
       return entry.origin === origin && !entry.back && (end === null || end > now);
     });
-    if (refusing) return refusing;
+    // `pending` names a refusal before an outage; the reason a caller hears says the same.
+    const refusing = active.find((entry) => entry.reason === "refused") ?? active[0];
+    if (refusing) {
+      // A person logged in again after this refusal: ask the site at once whether the session speaks
+      // again, instead of waiting out a pause the new session may have made pointless.
+      if (refusing.reason === "refused" && this.reloggedSince(refusing)) void this.refusals();
+      return refusing;
+    }
     const outage = this.outageOf(origin).at(-1);
-    if (!outage) return null;
-    void this.probeOnce(outage);
-    return outage;
+    if (outage) {
+      void this.probeOnce(outage);
+      return outage;
+    }
+    const refusal = this.refusalOf(origin).at(-1);
+    if (!refusal) return null;
+    void this.probeOnce(refusal);
+    return refusal;
   }
 
-  /** Ask once whether the site is back after the pause of this outage: an answer ends the outage, none pauses it again, longer. */
-  private probeOnce(outage: BlockadeEntry): Promise<void> {
-    const running = this.probing.get(outage.origin);
+  /** Ask once whether the site is back after the pause of this outage or refusal: an answer ends it, none pauses it again, longer. */
+  private probeOnce(pause: BlockadeEntry): Promise<void> {
+    const running = this.probing.get(pause.origin);
     if (running) return running;
-    const asked = this.probe(outage.url)
+    const asks = pause.reason === "refused" ? this.refusalProbe : this.probe;
+    // A refusal is asked of an address the site served, or of the page the person logged in on, not of the refused address itself.
+    const asked = asks(pause.reason === "refused" ? (pause.probeUrl ?? pause.url) : pause.url)
       .catch(() => false)
       .then((answered) => {
         this.sync();
         // Another process asked meanwhile and noted what it got.
-        if (this.outageOf(outage.origin).at(-1) !== outage) return;
-        if (answered) this.answered(outage);
-        else this.noteOutage(outage.origin, outage.url);
+        const latest = (pause.reason === "refused" ? this.refusalOf(pause.origin) : this.outageOf(pause.origin)).at(-1);
+        if (latest !== pause) return;
+        if (answered) this.answered(pause);
+        else if (pause.reason === "refused") this.noteRefusal(pause.origin, pause.url, pause.status);
+        else this.noteOutage(pause.origin, pause.url);
       })
       // A run that is gone has nothing to note.
       .catch(() => undefined)
-      .finally(() => this.probing.delete(outage.origin));
-    this.probing.set(outage.origin, asked);
+      .finally(() => this.probing.delete(pause.origin));
+    this.probing.set(pause.origin, asked);
     return asked;
   }
 
-  private answered(outage: BlockadeEntry): void {
-    outage.back = new Date(this.now()).toISOString();
+  private answered(pause: BlockadeEntry): void {
+    pause.back = new Date(this.now()).toISOString();
     this.write();
   }
 
@@ -357,6 +567,52 @@ export class Blockade {
     const seconds = Math.min(FAILURE_PAUSE_SECONDS * 2 ** this.outageOf(origin).length, LONGEST_FAILURE_PAUSE_SECONDS);
     const now = this.now();
     this.note({ origin, reason: "outage", at: new Date(now).toISOString(), until: new Date(now + seconds * 1000).toISOString(), url: url.slice(0, 300) });
+  }
+
+  /** The address the one request after the pause of a refusal asks: the page the person logged in on, or the last page the origin served. */
+  private probeUrlFor(origin: string): string {
+    const login = loginForRun(this.runDir);
+    if (login && originOf(login.landingUrl) === origin) return login.landingUrl;
+    return this.servedUrls.get(origin) ?? `${origin}/`;
+  }
+
+  /** Whether a refusal of this origin can also be the session of the run that ran out: the run works with a login on it. */
+  private withLoginFor(origin: string): boolean {
+    const login = loginForRun(this.runDir);
+    return login !== null && originOf(login.landingUrl) === origin;
+  }
+
+  /** When the person last logged in for this run, in milliseconds; 0 for a run without a login. */
+  private loggedInAt(): number {
+    const login = loginForRun(this.runDir);
+    return login ? Date.parse(login.loggedInAt) : 0;
+  }
+
+  /** Whether the login reaches this origin, by its landing page or by a cookie that covers it. A login on another origin says nothing about this one (#585, review). */
+  private loginCovers(origin: string): boolean {
+    return this.withLoginFor(origin) || loginCookieHeader(this.probeUrlFor(origin)) !== null;
+  }
+
+  /**
+   * Whether a person logged in again after this refusal. That session may speak where the old one did
+   * not, so the refusal is asked about at once, also one loep had given up on. It also starts the count
+   * of pauses anew: a refusal of an expired session is no episode of a firewall. A login that does not
+   * reach this origin says nothing about it, so it changes neither.
+   */
+  private reloggedSince(entry: BlockadeEntry): boolean {
+    return this.loginCovers(entry.origin) && Date.parse(entry.at) < this.loggedInAt();
+  }
+
+  private noteRefusal(origin: string, url: string, status: number | undefined): void {
+    // The count runs over the refusals since the last login, for an origin that login reaches; otherwise over all of them.
+    const sinceLogin = this.loginCovers(origin) ? this.loggedInAt() : 0;
+    const before = this.entries.filter((entry) => entry.origin === origin && entry.reason === "refused" && Date.parse(entry.at) >= sinceLogin).length;
+    const now = this.now();
+    const common = { origin, reason: "refused" as const, at: new Date(now).toISOString(), url: url.slice(0, 300), probeUrl: this.probeUrlFor(origin), ...(status === undefined ? {} : { status }), ...(this.withLoginFor(origin) ? { withLogin: true } : {}) };
+    // A firewall that keeps refusing is no site to wait for: after these pauses the origin is left alone, and the gate reports what stayed unmeasured.
+    if (before >= MAX_REFUSAL_PAUSES) return void this.note({ ...common, until: null });
+    const seconds = Math.min(FAILURE_PAUSE_SECONDS * 2 ** this.refusalOf(origin).length, LONGEST_FAILURE_PAUSE_SECONDS);
+    this.note({ ...common, until: new Date(now + seconds * 1000).toISOString() });
   }
 
   /** The outages of the site now, after one request for each whose pause is over: what `pending` says, so no agent starts while the site is down. */
@@ -379,6 +635,23 @@ export class Blockade {
     return this.outageOf(origin)[0]?.at ?? null;
   }
 
+  /** The origins of the site that refuse the run now, after one request for each whose pause is over: what `pending` says, so no agent starts while the site refuses. */
+  async refusals(): Promise<BlockadeEntry[]> {
+    this.sync();
+    const refusing: BlockadeEntry[] = [];
+    for (const origin of new Set(this.entries.filter((entry) => entry.reason === "refused" && this.ofSite(entry.origin)).map((entry) => entry.origin))) {
+      let refusal = this.refusalOf(origin).at(-1);
+      const end = refusal ? endOf(refusal) : null;
+      // A refusal that is over is asked about once; so is one from before a new login, also when loep gave up on it.
+      if (refusal && (this.reloggedSince(refusal) || (end !== null && end <= this.now()))) {
+        await this.probeOnce(refusal);
+        refusal = this.refusalOf(origin).at(-1);
+      }
+      if (refusal) refusing.push(refusal);
+    }
+    return refusing;
+  }
+
   /**
    * Wait out a pause of at most `longestSeconds`: by default a short one the site asked for; the sweep, which has no
    * agent waiting on it, also waits out a pause after failures. `deadlineMs` caps the whole wait, also when one short
@@ -388,6 +661,8 @@ export class Blockade {
   async pause(url: string, longestSeconds = SHORT_RETRY_AFTER_SECONDS, deadlineMs = Number.POSITIVE_INFINITY): Promise<BlockadeEntry | null> {
     const stopAt = this.now() + Math.max(0, deadlineMs);
     for (let entry = this.refuses(url); entry; entry = this.refuses(url)) {
+      // A site that refuses the run is not waited out here: the workflow waits as a whole, and an agent hears at once that it is refused.
+      if (entry.reason === "refused") return entry;
       const end = endOf(entry);
       const left = stopAt - this.now();
       if (end === null || end - this.now() > longestSeconds * 1000 || left <= 0) return entry;
@@ -443,6 +718,7 @@ export class Blockade {
   }
 
   /**
+  /**
    * The site asked for less traffic: the rest of the run goes slower, also after the pause (#749). Only an
    * origin of the site counts: a window of another party on a page asks nothing of the site. The pace is told to
    * this process even when the run cannot take the mark, as on a full disk: going slower is the point, noting it
@@ -454,15 +730,52 @@ export class Blockade {
     if (pace !== null) this.tellPace(pace);
   }
 
+  /**
+   * A navigation to this address was refused with 401 or 403. One refusal on one address is no blockade:
+   * a page can be honestly forbidden. An origin that served pages before and then refuses two different
+   * addresses with a short refusal page is a firewall or bot filter that refuses the run: it is paused,
+   * and one request asks after the pause whether it allows again.
+   */
+  refusedNavigation(url: string, status: number, headers: Record<string, string>, bodyBytes?: () => Promise<number | null>): void {
+    const origin = originOf(url);
+    if (!origin || !this.ofSite(origin) || this.refuses(url)) return;
+    const page = refusalPage(status, headers);
+    if (page === false) return;
+    if (page === true) return this.refuseAddress(origin, url, status);
+    // The answer names no length: only a short document is a refusal page, so the body has to say.
+    if (!bodyBytes) return;
+    void bodyBytes()
+      .catch(() => null)
+      .then((bytes) => {
+        if (bytes !== null && bytes <= REFUSAL_PAGE_BYTES && !this.refuses(url)) this.refuseAddress(origin, url, status);
+      });
+  }
+
+  /** A refused address counts toward a blockade only after the origin served a page in this process or before it. */
+  private refuseAddress(origin: string, url: string, status: number): void {
+    // An origin that never served a page of the site is not refusing the run: it may ask for a login, or forbid one address.
+    if (!this.loadedOrigins.has(origin)) return;
+    const refused = this.refusedUrls.get(origin) ?? new Set<string>();
+    refused.add(url);
+    this.refusedUrls.set(origin, refused);
+    if (refused.size < MAX_REFUSED_NAVIGATIONS) return;
+    this.refusedUrls.delete(origin);
+    this.noteRefusal(origin, url, status);
+  }
+
   /** A navigation to this address loaded. */
   loaded(url: string): void {
     const origin = originOf(url);
     if (!origin) return;
     this.loadedOrigins.set(origin, this.now());
+    this.servedUrls.set(origin, url);
     this.failures.delete(origin);
+    this.refusedUrls.delete(origin);
     this.sync();
     const outage = this.outageOf(origin).at(-1);
     if (outage) this.answered(outage);
+    const refusal = this.refusalOf(origin).at(-1);
+    if (refusal) this.answered(refusal);
   }
 
   /** A navigation to this address did not load: the connection failed or no answer came. */

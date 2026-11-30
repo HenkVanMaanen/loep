@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { launchBrowser, loadPage, newContext, spaceNavigations } from "../src/browser/session.ts";
-import { Blockade, BLOCKADES_FILE, blockadesNl, endOf, FAILURE_PAUSE_SECONDS, isLasting, LONGEST_FAILURE_PAUSE_SECONDS, LONGEST_RETRY_AFTER_SECONDS, MAX_FAILED_NAVIGATIONS, OriginBlocked, readBlockades, refusedRunNl, retryAfterSeconds, runBlockade, setRunBlockade, SHORT_RETRY_AFTER_SECONDS, TOO_MANY_BUDGET_SECONDS, TOO_MANY_PAUSE_SECONDS, type BlockadeEntry } from "../src/session/blockade.ts";
+import { Blockade, BLOCKADES_FILE, blockadesNl, endOf, FAILURE_PAUSE_SECONDS, isLasting, LONGEST_FAILURE_PAUSE_SECONDS, LONGEST_RETRY_AFTER_SECONDS, MAX_FAILED_NAVIGATIONS, MAX_REFUSAL_PAUSES, MAX_REFUSED_NAVIGATIONS, OriginBlocked, readBlockades, REFUSAL_PAGE_BYTES, refusedRunNl, retryAfterSeconds, runBlockade, setRunBlockade, SHORT_RETRY_AFTER_SECONDS, siteGivenUpNl, siteRefusalNl, TOO_MANY_BUDGET_SECONDS, TOO_MANY_PAUSE_SECONDS, type BlockadeEntry } from "../src/session/blockade.ts";
 import { writeManifest } from "../src/lib/manifest.ts";
 import { runSlowedBy429, SLOW_AFTER_429_MS, SLOWED_FILE, slowedAfter429Nl } from "../src/lib/pace.ts";
 import { Daemon } from "../src/session/daemon.ts";
@@ -241,6 +241,339 @@ test("a navigation that loads resets the count, and Retry-After is read as secon
   writeFileSync(join(run, BLOCKADES_FILE), "{");
   assert.deepEqual(readBlockades(run), []);
   assert.equal(existsSync(join(newRun(), BLOCKADES_FILE)), false);
+});
+
+test("a firewall that refuses two addresses of an origin that served pages is a blockade; one refusal, an origin that never served, and a full 403 page are not", () => {
+  const run = newRun();
+  const clock = Date.now();
+  const blockade = new Blockade(run, () => clock);
+  const shortPage = { "content-type": "text/html; charset=utf-8", "content-length": "480" };
+  const fullPage = { "content-type": "text/html; charset=utf-8", "content-length": String(REFUSAL_PAGE_BYTES + 1) };
+  blockade.loaded("https://www.example.nl/");
+  // One address refused, also when it is asked twice: a page can be honestly forbidden.
+  blockade.refusedNavigation("https://www.example.nl/verboden", 403, shortPage);
+  blockade.refusedNavigation("https://www.example.nl/verboden", 403, shortPage);
+  assert.equal(blockade.refuses("https://www.example.nl/"), null);
+  // An origin that never served a page: it may ask for a login, and no firewall took pages away there.
+  blockade.refusedNavigation("https://login.example.nl/a", 403, shortPage);
+  blockade.refusedNavigation("https://login.example.nl/b", 403, shortPage);
+  assert.equal(blockade.refuses("https://login.example.nl/"), null);
+  // A full page with 403 is a page of the site, not a refusal page of a firewall.
+  blockade.loaded("https://leden.example.nl/");
+  blockade.refusedNavigation("https://leden.example.nl/a", 403, fullPage);
+  blockade.refusedNavigation("https://leden.example.nl/b", 403, fullPage);
+  assert.equal(blockade.refuses("https://leden.example.nl/"), null);
+  // A login challenge is the site asking for credentials, not a firewall that refuses the visitor.
+  const challenge = { ...shortPage, "www-authenticate": 'Basic realm="leden"' };
+  blockade.loaded("https://leden.example.nl/");
+  blockade.refusedNavigation("https://leden.example.nl/c", 401, challenge);
+  blockade.refusedNavigation("https://leden.example.nl/d", 401, challenge);
+  assert.equal(blockade.refuses("https://leden.example.nl/"), null);
+  // Two addresses refused after the origin served pages: a blockade with a pause, and the status is kept.
+  blockade.loaded("https://www.example.nl/weer");
+  blockade.refusedNavigation("https://www.example.nl/a", 401, shortPage);
+  blockade.refusedNavigation("https://www.example.nl/b", 403, shortPage);
+  const entry = blockade.refuses("https://www.example.nl/c")!;
+  assert.equal(entry.reason, "refused");
+  assert.equal(entry.status, 403);
+  assert.equal(entry.until, new Date(clock + FAILURE_PAUSE_SECONDS * 1000).toISOString());
+  assert.equal(isLasting(entry), false, "a refusal pauses and is not given up");
+  assert.match(new OriginBlocked("https://www.example.nl/c", entry).message, /is niet opgevraagd: 2 navigaties naar https:\/\/www\.example\.nl op rij werden geweigerd met 403 .*De site weigert deze run: loep vraagt de site niets tot /);
+  assert.match(refusedRunNl(entry), /^de site weigert deze run: https:\/\/www\.example\.nl antwoordde op \d{4}-\d\d-\d\d om \d\d:\d\d op 2 navigaties op rij met 403/);
+  // A 403 of a non-page, such as a protected file, is no refusal page either.
+  blockade.loaded("https://bestanden.example.nl/");
+  blockade.refusedNavigation("https://bestanden.example.nl/a.pdf", 403, { "content-type": "application/pdf", "content-length": "900" });
+  blockade.refusedNavigation("https://bestanden.example.nl/b.pdf", 403, { "content-type": "application/pdf", "content-length": "900" });
+  assert.equal(blockade.refuses("https://bestanden.example.nl/"), null);
+  assert.match(blockadesNl(run)[0]!, /^https:\/\/www\.example\.nl weigerde één keer de verzoeken van het onderzoek met 403 \(een firewall of botfilter\)\. Wat in die tijd niet kon worden gemeten, staat bij het criterium als niet bereikbaar\.$/);
+});
+
+test("after the pause of a refusal one request asks whether the site allows again: still a 403 pauses longer, any other answer lets the sessions in", async () => {
+  const run = newRun();
+  let clock = Date.now();
+  let allows = false;
+  const probes: string[] = [];
+  const blockade = new Blockade(run, () => clock, async () => false, async (url) => {
+    probes.push(url);
+    return allows;
+  });
+  const shortPage = { "content-type": "text/html; charset=utf-8", "content-length": "480" };
+  blockade.loaded("https://www.example.nl/");
+  blockade.refusedNavigation("https://www.example.nl/a", 403, shortPage);
+  blockade.refusedNavigation("https://www.example.nl/b", 403, shortPage);
+  const first = blockade.refuses("https://www.example.nl/c")!;
+  assert.deepEqual(probes, [], "no request during the pause");
+  clock = endOf(first)! + 1;
+  // Still a 403: the pause doubles, and every request stays refused.
+  const [second] = await blockade.refusals();
+  assert.equal(second!.reason, "refused");
+  assert.equal(Date.parse(second!.until!) - Date.parse(second!.at), 2 * FAILURE_PAUSE_SECONDS * 1000);
+  assert.deepEqual(probes, ["https://www.example.nl/"], "one request asks a page the origin served, not the address that refused");
+  // The site allows the run again: an answer that is no refusal ends it, also for a new process.
+  allows = true;
+  clock = endOf(second!)! + 1;
+  assert.deepEqual(await blockade.refusals(), []);
+  assert.equal(blockade.refuses("https://www.example.nl/c"), null);
+  assert.ok(readBlockades(run).at(-1)!.back);
+  const later = new Blockade(run, () => clock, async () => false, async () => false);
+  assert.deepEqual(await later.refusals(), []);
+  assert.equal(later.refuses("https://www.example.nl/c"), null);
+  assert.match(blockadesNl(run)[0]!, /^https:\/\/www\.example\.nl weigerde 2 keer de verzoeken van het onderzoek met 403 \(een firewall of botfilter\); de site liet ze om \d\d:\d\d weer toe\./);
+});
+
+test("without a content-length the body decides: a full 403 page served chunked is no firewall page, a short one is", async () => {
+  const run = newRun();
+  const blockade = new Blockade(run);
+  const chunked = { "content-type": "text/html; charset=utf-8" };
+  const big = async (): Promise<number> => REFUSAL_PAGE_BYTES + 1;
+  blockade.loaded("https://www.example.nl/");
+  blockade.refusedNavigation("https://www.example.nl/a", 403, chunked, big);
+  blockade.refusedNavigation("https://www.example.nl/b", 403, chunked, big);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(readBlockades(run), [], "a full page without a length is no refusal page");
+  const short = async (): Promise<number> => 480;
+  blockade.refusedNavigation("https://www.example.nl/c", 401, chunked, short);
+  blockade.refusedNavigation("https://www.example.nl/d", 403, chunked, short);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(readBlockades(run).map((entry) => [entry.reason, entry.status]), [["refused", 403]]);
+});
+
+test("a run with a login probes the page the person logged in on, and says the refusal can be a session that ran out", async () => {
+  const run = newRun();
+  const landing = "https://www.example.nl/mijn";
+  writeFileSync(join(run, "manifest.json"), JSON.stringify({ login: { origin: "https://www.example.nl", loginUrl: "https://www.example.nl/inloggen", landingUrl: landing, role: "test", loggedInAt: new Date().toISOString() } }));
+  let clock = Date.now();
+  const probes: string[] = [];
+  const blockade = new Blockade(run, () => clock, async () => false, async (url) => {
+    probes.push(url);
+    return true;
+  });
+  const shortPage = { "content-type": "text/html; charset=utf-8", "content-length": "480" };
+  blockade.loaded("https://www.example.nl/");
+  blockade.refusedNavigation("https://www.example.nl/mijn/a", 403, shortPage);
+  blockade.refusedNavigation("https://www.example.nl/mijn/b", 401, shortPage);
+  const entry = blockade.refuses("https://www.example.nl/")!;
+  assert.equal(entry.withLogin, true);
+  assert.equal(entry.probeUrl, landing);
+  assert.match(refusedRunNl(entry), /De run werkt met een inlog, dus dit kan ook een inlogsessie zijn die verlopen is; laat een mens opnieuw inloggen met loep audit login/);
+  clock = endOf(entry)! + 1;
+  // The page the person logged in on allows the run again: the session speaks for the member pages, so the refusal ends.
+  assert.deepEqual(await blockade.refusals(), []);
+  assert.deepEqual(probes, [landing]);
+  assert.ok(readBlockades(run).at(-1)!.back);
+});
+
+test("a new login after a login screen that answered 401 asks the site at once, and the pauses of the old session count no longer", async () => {
+  const run = newRun();
+  const originUrl = "https://www.example.nl";
+  const landing = `${originUrl}/mijn`;
+  const manifest = (loggedInAt: string): string => JSON.stringify({ login: { origin: originUrl, loginUrl: `${originUrl}/inloggen`, landingUrl: landing, role: "test", loggedInAt } });
+  const oldLogin = new Date(Date.now() - 3_600_000).toISOString();
+  writeFileSync(join(run, "manifest.json"), manifest(oldLogin));
+  const shortPage = { "content-type": "text/html; charset=utf-8", "content-length": "480" };
+  let clock = Date.now();
+  let allows = false;
+  const probes: string[] = [];
+  const blockade = new Blockade(run, () => clock, async () => false, async (url) => {
+    probes.push(url);
+    return allows;
+  });
+  blockade.loaded(`${originUrl}/`);
+  // The session ran out: the login screen and the member pages answer 401 with a short page.
+  blockade.refusedNavigation(`${originUrl}/mijn/aanvragen`, 401, shortPage);
+  blockade.refusedNavigation(`${originUrl}/mijn/gegevens`, 401, shortPage);
+  const paused = blockade.refuses(`${originUrl}/`)!;
+  assert.equal(paused.withLogin, true);
+  assert.notEqual(paused.until, null);
+  assert.deepEqual(probes, [], "a pause that still runs is not asked about");
+
+  // A person logs in again while the pause runs: the site is asked at once, and the answer is no at first.
+  clock += 10_000;
+  writeFileSync(join(run, "manifest.json"), manifest(new Date(clock + 1000).toISOString()));
+  const still = await blockade.refusals();
+  assert.deepEqual(probes, [landing], "the question goes to the page the person logged in on");
+  assert.equal(still.length, 1, "the site does not allow the run yet");
+  assert.ok(Date.parse(still[0]!.at) > Date.parse(paused.at), "a new pause, not the one from before the login");
+
+  // The second login does allow it: the refusal ends at once, also before its pause is over.
+  allows = true;
+  clock += 1000;
+  writeFileSync(join(run, "manifest.json"), manifest(new Date(clock + 2000).toISOString()));
+  assert.deepEqual(await blockade.refusals(), []);
+  assert.deepEqual(probes, [landing, landing]);
+  assert.ok(readBlockades(run).at(-1)!.back);
+});
+
+test("a new login also ends a refusal loep had given up on, and the pauses from before it no longer lead to giving up", async () => {
+  const run = newRun();
+  const originUrl = "https://www.example.nl";
+  const landing = `${originUrl}/mijn`;
+  const manifest = (loggedInAt: string): string => JSON.stringify({ login: { origin: originUrl, loginUrl: `${originUrl}/inloggen`, landingUrl: landing, role: "test", loggedInAt } });
+  const start = Date.now() - 3_600_000;
+  const oldLogin = new Date(start - 60_000).toISOString();
+  writeFileSync(join(run, "manifest.json"), manifest(oldLogin));
+  const earlier = Array.from({ length: MAX_REFUSAL_PAUSES }, (_, index) => ({ origin: originUrl, reason: "refused" as const, at: new Date(start + index * 1000).toISOString(), until: new Date(start + index * 1000 + 300_000).toISOString(), url: `${originUrl}/verboden/${index}`, status: 403, back: new Date(start + index * 1000 + 240_000).toISOString() }));
+  writeFileSync(join(run, BLOCKADES_FILE), JSON.stringify({ origins: earlier }));
+  const clock = Date.now();
+  const old = new Blockade(run, () => clock, async () => false, async () => true);
+  old.loaded(`${originUrl}/`);
+  old.refusedNavigation(`${originUrl}/a`, 403, { "content-type": "text/html", "content-length": "480" });
+  old.refusedNavigation(`${originUrl}/b`, 403, { "content-type": "text/html", "content-length": "480" });
+  // The old session's pauses are spent: without a new login this refusal would be the last.
+  assert.equal(isLasting(old.refuses(`${originUrl}/`)!), true, "the pauses of the old session count");
+  assert.notEqual(siteGivenUpNl(run), null);
+  // A person logs in again: the site allows the run, so the refusal goes, also though loep had given up on it.
+  writeFileSync(join(run, "manifest.json"), manifest(new Date(clock + 1000).toISOString()));
+  assert.deepEqual(await old.refusals(), []);
+  assert.equal(siteGivenUpNl(run), null);
+  // And the pauses of the old session count no longer: a new refusal gets a pause, not the end of the run.
+  const fresh = new Blockade(run, () => clock, async () => false, async () => false);
+  fresh.loaded(`${originUrl}/`);
+  fresh.refusedNavigation(`${originUrl}/c`, 403, { "content-type": "text/html", "content-length": "480" });
+  fresh.refusedNavigation(`${originUrl}/d`, 403, { "content-type": "text/html", "content-length": "480" });
+  const next = fresh.refuses(`${originUrl}/`)!;
+  assert.notEqual(next.until, null, "a new episode starts its own pauses");
+  assert.equal(isLasting(next), false);
+});
+
+test("a refusal that keeps coming back is paused a few times and then left alone for the rest of the run, so the run can end", async () => {
+  const run = newRun();
+  const start = Date.now() - 600_000;
+  const earlier = Array.from({ length: MAX_REFUSAL_PAUSES }, (_, index) => ({ origin: "https://www.example.nl", reason: "refused" as const, at: new Date(start + index * 1000).toISOString(), until: new Date(start + index * 1000 + 300_000).toISOString(), url: `https://www.example.nl/verboden/${index}`, status: 403, back: new Date(start + index * 1000 + 240_000).toISOString() }));
+  writeFileSync(join(run, BLOCKADES_FILE), JSON.stringify({ origins: earlier }));
+  const blockade = new Blockade(run);
+  const shortPage = { "content-type": "text/html; charset=utf-8", "content-length": "480" };
+  blockade.loaded("https://www.example.nl/");
+  blockade.refusedNavigation("https://www.example.nl/a", 403, shortPage);
+  blockade.refusedNavigation("https://www.example.nl/b", 403, shortPage);
+  const entry = blockade.refuses("https://www.example.nl/")!;
+  assert.equal(entry.reason, "refused");
+  assert.equal(entry.until, null);
+  assert.equal(isLasting(entry), true, "after these pauses the origin is left alone");
+  assert.match(blockadesNl(run)[0]!, /^de site weigert deze run: https:\/\/www\.example\.nl antwoordde op .* Daarna is daar niets meer gevraagd/);
+  // A lasting refusal is not asked about again, so the site is left in peace. It is said apart from a pause:
+  // the workflow ends the run for it instead of waiting for a site that will not allow again.
+  assert.equal(await siteRefusalNl(run), null);
+  assert.match(siteGivenUpNl(run)!, new RegExp(`^de site weigert deze run: https:\\/\\/www\\.example\\.nl weigert sinds \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d de verzoeken van het onderzoek met 403 \\(een firewall of botfilter\\)\\. loep heeft na ${MAX_REFUSAL_PAUSES} pauzes opgegeven: .* de run kan hier niet verder$`));
+});
+
+test("a lasting refusal the site allowed again after a new login is no longer given up, also in the report", () => {
+  const run = newRun();
+  writeFileSync(join(run, BLOCKADES_FILE), JSON.stringify({ origins: [{ origin: "https://www.example.nl", reason: "refused", at: "2026-10-20T10:00:00.000Z", until: null, url: "https://www.example.nl/verboden", status: 403, back: "2026-10-20T11:00:00.000Z" }] }));
+  assert.equal(siteGivenUpNl(run), null, "the site allowed the run again, so nothing was given up");
+  const lines = blockadesNl(run);
+  assert.equal(lines.length, 1);
+  assert.doesNotMatch(lines[0]!, /^de site weigert deze run/);
+  assert.match(lines[0]!, /^https:\/\/www\.example\.nl weigerde één keer de verzoeken van het onderzoek met 403 \(een firewall of botfilter\); de site liet ze om \d\d:\d\d weer toe\. Wat in die tijd niet kon worden gemeten, staat bij het criterium als niet bereikbaar\.$/);
+});
+
+test("a lasting refusal that a newer refusal superseded is no longer given up, also in the report (#585)", () => {
+  const run = newRun();
+  writeFileSync(join(run, BLOCKADES_FILE), JSON.stringify({ origins: [
+    { origin: "https://www.example.nl", reason: "refused", at: "2026-10-20T10:00:00.000Z", until: null, url: "https://www.example.nl/verboden", status: 403 },
+    { origin: "https://www.example.nl", reason: "refused", at: "2026-10-20T10:30:00.000Z", until: "2026-10-20T10:35:00.000Z", url: "https://www.example.nl/ook-verboden", status: 403, back: "2026-10-20T10:34:00.000Z" },
+  ] }));
+  // The run asked the origin again after the lasting entry, and the site answered: the old entry no longer says it is given up.
+  assert.equal(siteGivenUpNl(run), null);
+  const lines = blockadesNl(run);
+  assert.equal(lines.length, 1);
+  assert.doesNotMatch(lines[0]!, /^de site weigert deze run/);
+  assert.match(lines[0]!, /^https:\/\/www\.example\.nl weigerde 2 keer de verzoeken van het onderzoek met 403 \(een firewall of botfilter\); de site liet ze om \d\d:\d\d weer toe\. Wat in die tijd niet kon worden gemeten, staat bij het criterium als niet bereikbaar\.$/);
+});
+
+test("a login on another origin does not end a given-up refusal of this origin (#585)", async () => {
+  const run = newRun();
+  const clock = Date.now();
+  writeFileSync(join(run, "manifest.json"), JSON.stringify({ login: { origin: "https://login.example.nl", loginUrl: "https://login.example.nl/inloggen", landingUrl: "https://login.example.nl/mijn", role: "test", loggedInAt: new Date(clock).toISOString() } }));
+  writeFileSync(join(run, BLOCKADES_FILE), JSON.stringify({ origins: [{ origin: "https://www.example.nl", reason: "refused", at: new Date(clock - 60_000).toISOString(), until: null, url: "https://www.example.nl/verboden", status: 403 }] }));
+  const probes: string[] = [];
+  const blockade = new Blockade(run, () => clock, async (url) => { probes.push(url); return true; }, async (url) => { probes.push(url); return true; });
+  assert.equal((await blockade.refusals()).length, 1, "the refusal still stands");
+  assert.deepEqual(probes, [], "the login does not reach this origin, so the site is not asked again for it");
+  assert.notEqual(siteGivenUpNl(run), null, "the origin is still given up");
+});
+
+test("a firewall that refuses two navigations mid-run is a blockade: the refused page is not measured, the agent hears it, and the site is asked nothing more", async () => {
+  const run = newRun();
+  const { daemon, loep } = await daemonFor(run);
+  try {
+    assert.equal((await loep("open", "/")).ok, true);
+    // One forbidden address is no blockade: the page is reported as the site answered it.
+    const one = await loep("open", "/denied/a");
+    assert.equal(one.ok, true);
+    assert.equal(one.print.status, 403);
+    // The second address is: that page is no page, and the answer says why.
+    const refused = await loep("open", "/denied/b");
+    assert.equal(refused.ok, false);
+    assert.match(refused.print.error as string, /\/denied\/b is niet opgevraagd: 2 navigaties naar .* werden geweigerd met 403 .*De site weigert deze run: /);
+    assert.match(refused.print.blockade as string, /De site weigert deze run: /);
+    const observed = observation(run, refused.print.id as string);
+    assert.equal(observed.page, null, "a refused navigation is no page");
+    assert.deepEqual(observed.blockades?.map((entry) => [entry.reason, entry.status]), [["refused", 403]]);
+    // Every next page of that origin is refused without asking the site, and pending names the refusal.
+    const count = site.requests.length;
+    const next = await loep("open", "/form.html");
+    assert.equal(next.ok, false);
+    assert.match(next.print.error as string, /\/form\.html is niet opgevraagd: .*De site weigert deze run: /);
+    assert.equal(site.requests.length, count, "nothing more reached the site");
+    assert.match((await siteRefusalNl(run))!, new RegExp(`^de site weigert deze run: ${site.origin.replace(/[.]/g, "\\.")} weigert sinds \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d de verzoeken van het onderzoek met 403 \\(een firewall of botfilter\\)\\. loep vraagt de site niets tot \\d\\d:\\d\\d:\\d\\d en kijkt dan met één verzoek of ze terug is\\. Start geen agents en draai pending na die tijd opnieuw$`));
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("a full 403 page of a site that is already protected is no firewall, also when two addresses answer it", async () => {
+  const run = newRun();
+  const { daemon, loep } = await daemonFor(run);
+  try {
+    assert.equal((await loep("open", "/")).ok, true);
+    // The site forbids two pages with a full page of its own: the pages are measured as what the site answered.
+    assert.equal((await loep("open", "/forbidden/a")).print.status, 403);
+    const second = await loep("open", "/forbidden/b");
+    assert.equal(second.ok, true);
+    assert.equal(second.print.status, 403);
+    assert.equal(second.print.blockade, undefined);
+    assert.deepEqual(readBlockades(run), []);
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("a full 403 page served without a content-length is no firewall page either", async () => {
+  const run = newRun();
+  const { daemon, loep } = await daemonFor(run);
+  try {
+    assert.equal((await loep("open", "/")).ok, true);
+    // Chunked, as HTTP/2 or a proxy serves it: the body has to show that it is a full page of the site.
+    assert.equal((await loep("open", "/chunked-denied/a")).print.status, 403);
+    assert.equal((await loep("open", "/chunked-denied/b")).print.status, 403);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(readBlockades(run), []);
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("the sweep resets the refused count when a page of the origin loads, as a session does", async () => {
+  const run = newRun();
+  writeFileSync(join(run, "inventory.json"), JSON.stringify({ baseUrl: `${site.origin}/`, origin: site.origin, pages: [] }));
+  setRunBlockade(run);
+  const browser = await launchBrowser();
+  try {
+    const page = await (await newContext(browser, { writes: null })).newPage();
+    await loadPage(page, `${site.origin}/`);
+    // One forbidden address, and then a page that loads: the count starts again, however far apart they are in a sweep.
+    assert.equal((await loadPage(page, `${site.origin}/denied/a`)).status, 403);
+    await loadPage(page, `${site.origin}/form.html`);
+    assert.equal((await loadPage(page, `${site.origin}/denied/b`)).status, 403);
+    assert.deepEqual(readBlockades(run).filter((entry) => entry.reason === "refused"), [], "one refusal since the last page is no firewall");
+    // Two addresses without a page in between: the sweep sees the firewall and leaves the origin alone.
+    await assert.rejects(loadPage(page, `${site.origin}/denied/c`), OriginBlocked);
+    assert.deepEqual(readBlockades(run).map((entry) => [entry.reason, entry.status]), [["refused", 403]]);
+  } finally {
+    setRunBlockade(null);
+    await browser.close();
+  }
 });
 
 test("failed navigations pause an origin and do not give it up: the pause ends, doubles when it fails again, and an entry of an older run ends too", () => {

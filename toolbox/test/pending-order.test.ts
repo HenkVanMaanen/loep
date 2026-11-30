@@ -74,6 +74,28 @@ test("pending lists the judges by the size of their candidates file, a missing f
   const over = await instrumentPending(dir);
   assert.equal(over.sitePause, undefined);
   assert.equal(briefPending(over).sitePause, undefined);
+
+  // A firewall refused navigations of the site with 401 or 403 after it served pages: pending says the site refuses the run.
+  const refusedAt = new Date(Date.now() - 60_000).toISOString();
+  writeFileSync(join(dir, BLOCKADES_FILE), JSON.stringify({ origins: [{ origin: "https://www.example.nl", reason: "refused", at: refusedAt, until: new Date(Date.now() + 240_000).toISOString(), url: `${home}verboden`, status: 403 }] }));
+  const refusing = await instrumentPending(dir);
+  assert.match(refusing.siteRefusal!, /^de site weigert deze run: https:\/\/www\.example\.nl weigert sinds \d{4}-\d\d-\d\d \d\d:\d\d de verzoeken van het onderzoek met 403 \(een firewall of botfilter\)\. loep vraagt de site niets tot \d\d:\d\d:\d\d en kijkt dan met één verzoek of ze terug is\. Start geen agents en draai pending na die tijd opnieuw$/);
+  assert.equal(refusing.siteOutage, undefined, "a refusal is no outage");
+  assert.equal(refusing.sitePause, undefined, "a refusal is no 429 pause");
+  assert.ok(refusing.noteNl.startsWith(`${refusing.siteRefusal}. `));
+  assert.equal(briefPending(refusing).siteRefusal, refusing.siteRefusal);
+  // A refusal loep gave up on is no pause to wait for: pending says so apart, so the workflow can end the run.
+  writeFileSync(join(dir, BLOCKADES_FILE), JSON.stringify({ origins: [{ origin: "https://www.example.nl", reason: "refused", at: refusedAt, until: null, url: `${home}verboden`, status: 403 }] }));
+  const lasting = await instrumentPending(dir);
+  assert.equal(lasting.siteRefusal, undefined, "a site loep gave up on is no pause to wait for");
+  assert.match(lasting.siteGivenUp!, /^de site weigert deze run: https:\/\/www\.example\.nl weigert sinds \d{4}-\d\d-\d\d \d\d:\d\d de verzoeken van het onderzoek met 403 \(een firewall of botfilter\)\. loep heeft na 4 pauzes opgegeven: .* de run kan hier niet verder$/);
+  assert.ok(lasting.noteNl.startsWith(`${lasting.siteGivenUp}. `));
+  assert.equal(briefPending(lasting).siteGivenUp, lasting.siteGivenUp);
+  assert.equal(briefPending(lasting).siteRefusal, undefined);
+  // A refusal of an embedded window of another party refuses that window, not the run.
+  writeFileSync(join(dir, BLOCKADES_FILE), JSON.stringify({ origins: [{ origin: "https://player.example.com", reason: "refused", at: refusedAt, until: new Date(Date.now() + 240_000).toISOString(), url: "https://player.example.com/x", status: 403 }] }));
+  const refusedFrame = await instrumentPending(dir);
+  assert.equal(refusedFrame.siteRefusal, undefined, "another party refusing stops nothing");
 });
 
 test("pending lists the verifiers and the finishers by the size of their candidates file", async () => {

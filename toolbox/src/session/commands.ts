@@ -24,6 +24,7 @@ import { timeLimits } from "../instruments/timelimits.ts";
 import { timerNl } from "../lib/timelimits.ts";
 import { isLogout, LOGOUT_REFUSED_NL, runLoginMark } from "../lib/login.ts";
 import { drawMarks, MARK_COLOURS, type Mark } from "./marks.ts";
+import { OriginBlocked } from "./blockade.ts";
 import { paste, press } from "./inputs.ts";
 import type { Images } from "./observations.ts";
 import { media } from "./media-command.ts";
@@ -98,6 +99,9 @@ export async function act(context: Context, pauseMs: number, action: () => Promi
   const clipboardBefore = await clipboardMark(page);
   await action();
   await settleAfter(surface, navigations, pauseMs);
+  // A click, a back or a reload can land on a page a firewall refused as well: that is no page of the site, and not measured.
+  const refusedPage = env.blockade?.refuses(page.url());
+  if (refusedPage?.reason === "refused") throw new OriginBlocked(page.url(), refusedPage);
   // An action can start a navigation that arrives while the page is being read: a form that is sent to a slow server.
   // Reading then finds a document without a body, or reads the page that is on its way out. In both cases the new page is waited for and read again.
   let doc: string | null = null;
@@ -459,6 +463,9 @@ const goto: Handler = async (context, args) => {
   const { surface, env } = context;
   await env.politeness.before(args[0]!);
   const response = await gotoEnd(surface.page, args[0]!, { waitUntil: "load" });
+  // A navigation that a firewall refused is no page of the site: the response listener noted the blockade as the answer came in.
+  const refused = env.blockade?.refuses(args[0]!);
+  if (refused?.reason === "refused") throw new OriginBlocked(args[0]!, refused);
   await settlePage(surface.page);
   const facts = await pageFacts(surface);
   const result = { status: response?.status() ?? null, url: facts?.url ?? null, title: facts?.title ?? null };

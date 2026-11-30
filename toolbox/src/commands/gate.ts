@@ -16,7 +16,7 @@ import { cliCall } from "../lib/commands.ts";
 import { loadRun, type PageData, type RunData } from "../lib/rundata.ts";
 import { requestVerdict } from "../lib/sendrefusals.ts";
 import { acceptedGapFor, frameAddress, frameEntry, frameStanding, pageTypeOf, REVIEW_STATE_CHECK, type AcceptedGapDecider, type Component } from "../lib/sitemodel.ts";
-import { isLasting, refusedRunNl } from "../session/blockade.ts";
+import { isLasting, newestPerOrigin, refusedRunNl } from "../session/blockade.ts";
 import { drawMarks } from "../session/marks.ts";
 import { coversContent, type Overlay } from "../session/recipe.ts";
 import type { CapturedState } from "./modelsweep.ts";
@@ -245,10 +245,11 @@ export function gateChecks(run: RunData): { checks: Check[]; gaps: Gap[]; warnin
     ],
     `${run.pages.length} pagina's geladen`,
   );
-  // An origin that refused the evaluation for the rest of the run: what the sweep had to measure after that is missing.
+  // An origin that refused the evaluation for the rest of the run, or a firewall that still refuses it: what had to be measured after that is missing.
   add(
     "site-answered",
-    (run.blockades ?? []).filter(isLasting).map((entry) => ({ check: "site-answered", page: null, url: entry.url, state: "default", missingNl: refusedRunNl(entry), measured: { origin: entry.origin, reason: entry.reason, at: entry.at } })),
+    // Only the newest entry of an origin counts: a later refusal, or a question loep asked after it, supersedes an older one (#585).
+    (run.blockades ?? []).filter((entry) => !entry.back && newestPerOrigin(run.blockades ?? []).has(entry) && (isLasting(entry) || entry.reason === "refused")).map((entry) => ({ check: "site-answered", page: null, url: entry.url, state: "default", missingNl: refusedRunNl(entry), measured: { origin: entry.origin, reason: entry.reason, at: entry.at } })),
     "geen origin heeft verzoeken van het onderzoek geweigerd",
   );
   // Left under skipped by an inventory from before such downloads were counted as documents, or on an origin outside the run.
@@ -1093,14 +1094,15 @@ export function route(fixedGaps: Gap[], reviewedGaps: Gap[], answered: boolean, 
 }
 
 /**
- * Nothing is left to judge when the site refuses the run for good, or more than half of the sample
- * did not load. Only pages of the sample count: a page the inventory skipped is not in it.
+ * Nothing is left to judge when the site refuses the run for good and not one page was measured, or
+ * more than half of the sample did not load. A refusal never throws away a run that measured pages:
+ * what stayed unmeasured becomes a limitation there, so the verdicts of the pages that did load keep
+ * their value. Only pages of the sample count: a page the inventory skipped is not in it.
  */
 function nothingToJudge(gaps: Gap[], pages: Pick<RunData["pages"][number], "item">[]): boolean {
-  const home = pages[0] ? new URL(pages[0].item.url).origin : null;
-  if (gaps.some((gap) => gap.check === "site-answered" && (gap.measured as { origin?: string } | undefined)?.origin === home)) return true;
+  if (pages.length === 0) return gaps.some((gap) => gap.check === "site-answered");
   const unloaded = new Set(gaps.filter((gap) => gap.check === "pages-loaded" && gap.page !== null).map((gap) => gap.page));
-  return pages.length > 0 && unloaded.size * 2 > pages.length;
+  return unloaded.size * 2 > pages.length;
 }
 
 /**

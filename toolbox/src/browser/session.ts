@@ -5,7 +5,7 @@ import { CLOUDFLARE_HEADER, isChallenge } from "../lib/challenge.ts";
 import { confirmLoginOn, LoginExpired, logsOut, registerSessionSecrets, runLoginMark, runLoginState, runOfLogin, sessionWithAliases, throwIfLoginExpired, watchLogin } from "../lib/login.ts";
 import { addressOf, fixedReadFor, noteFixedRead, noteRefusedRead, readDecision, readRuleFor, runReads, type ReadRequest } from "../lib/reads.ts";
 import { claimInTurn, claimLink, isThisMachine, isWriteOrigin, runWrites, SocketFrames, type PassedWrite, type SendDeadline, type WriteAccess } from "../lib/writes.ts";
-import { LONGEST_FAILURE_PAUSE_SECONDS, LONGEST_RETRY_AFTER_SECONDS, OriginBlocked, runBlockade } from "../session/blockade.ts";
+import { LONGEST_FAILURE_PAUSE_SECONDS, LONGEST_RETRY_AFTER_SECONDS, OriginBlocked, REFUSAL_STATUSES, runBlockade } from "../session/blockade.ts";
 import { excludedPageNl, MESSAGE_VALUES, noteRefusedByBlockade, onSite, runScope, secretLeavesRunNl } from "../session/safety.ts";
 import { answerRefusalNl, httpRecordings, httpReplayNl, httpSendOf, keptHeaders, playRecording, socketRecordings, type HttpRecordings, type PassedReplay, type Recorder } from "../lib/recordings.ts";
 import { shieldForRun, type Shield } from "../lib/secrets.ts";
@@ -479,7 +479,15 @@ export async function newContext(browser: Browser, options: ContextOptions = {},
   // The blockade of the run, in a command of the sweep: a site that refused the evaluation is asked nothing, and a 429 it gives ends the asking.
   const blockade = runBlockade();
   context.on("response", (response) => {
-    if (blockade && response.status() === 429 && blockade.ofSite(response.url())) blockade.blockade.tooMany(response.url(), response.headers()["retry-after"], response.request().isNavigationRequest());
+    if (blockade && blockade.ofSite(response.url())) {
+      const status = response.status();
+      const navigation = response.request().isNavigationRequest() && response.request().method() === "GET";
+      if (status === 429) blockade.blockade.tooMany(response.url(), response.headers()["retry-after"], response.request().isNavigationRequest());
+      // A firewall that refuses navigations with 401 or 403 after the site served pages refuses the run; the error page is no page of the site.
+      else if (REFUSAL_STATUSES.has(status) && navigation) blockade.blockade.refusedNavigation(response.url(), status, response.headers(), async () => (await response.body()).length);
+      // A page that serves counts as served here too, so two forbidden addresses far apart in a sweep are no firewall.
+      if (navigation && status >= 200 && status < 400 && status !== 204) blockade.blockade.loaded(response.url());
+    }
     try {
       if (response.headers()[CLOUDFLARE_HEADER]) viaCloudflare.add(new URL(response.url()).hostname);
     } catch {
@@ -644,10 +652,15 @@ export async function loadPage(page: Page, url: string, referer?: string): Promi
   }
   let settle = await settlePage(page);
   // In a run with a login: a page that looks like the login screen is checked, and the page is loaded again when the session still holds.
+  // This comes before a refusal is reported: a 401 or 403 on a member page can be the session that ran out, and LoginExpired says what to do.
   if (await watchLogin(page, url)) {
     response = await gotoEnd(page, url, options);
     settle = await settlePage(page);
   }
+  // A navigation that a firewall refused is no page of the site: the response listener noted the blockade as the answer
+  // came in, and the error page is not measured as the page that was asked for. A reload after a login check may have been allowed again.
+  const refusal = blockade?.refuses(url);
+  if (refusal?.reason === "refused") throw new OriginBlocked(url, refusal);
   if (await revealOnScroll(page)) settle = (await settlePage(page)) ?? settle;
   return {
     status: response?.status() ?? null,

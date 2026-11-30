@@ -379,6 +379,24 @@ test("an origin that refused the evaluation for the rest of the run is coverage 
   assert.equal(checked.checks.find((check) => check.name === "site-answered")?.ok, false);
 });
 
+test("a site that a firewall refused is coverage that was missing; one that allowed the run again is not", () => {
+  const entry = (back: string | undefined) => ({ origin: "https://site.nl", reason: "refused" as const, at: "2026-10-20T10:00:00.000Z", until: "2026-10-20T10:05:00.000Z", url: "https://site.nl/verboden", status: 403, ...(back ? { back } : {}) });
+  const checked = gateChecks(gateRun([gatePage("P1", "https://site.nl/")], { blockades: [entry(undefined)] }));
+  assert.deepEqual(checked.gaps.map((gap) => [gap.check, gap.url]), [["site-answered", "https://site.nl/verboden"]]);
+  assert.match(checked.gaps[0]!.missingNl, /^de site weigert deze run: https:\/\/site\.nl antwoordde op 2026-10-20 om \d\d:\d\d op 2 navigaties op rij met 403 \(een firewall of botfilter\), nadat de site daar eerder pagina's gaf\. Daarna is daar niets meer gevraagd; wat daarna nog gemeten moest worden, is niet gemeten\.$/);
+  const allowed = gateChecks(gateRun([gatePage("P1", "https://site.nl/")], { blockades: [entry("2026-10-20T10:06:00.000Z")] }));
+  assert.deepEqual(allowed.gaps, []);
+  // Also a lasting refusal that a new login got the site to allow is no missing coverage any more.
+  const cleared = gateChecks(gateRun([gatePage("P1", "https://site.nl/")], { blockades: [{ ...entry(undefined), until: null, back: "2026-10-20T11:00:00.000Z" }] }));
+  assert.deepEqual(cleared.gaps, []);
+  // A lasting refusal that a newer refusal superseded is no gap either: the run asked the origin again, and the site answered (#585).
+  const lasting = { ...entry(undefined), until: null };
+  const later = { ...entry("2026-10-20T10:34:00.000Z"), at: "2026-10-20T10:30:00.000Z" };
+  assert.deepEqual(gateChecks(gateRun([gatePage("P1", "https://site.nl/")], { blockades: [lasting, later] })).gaps, []);
+  // The newest refusal that the site did not answer yet still is.
+  assert.deepEqual(gateChecks(gateRun([gatePage("P1", "https://site.nl/")], { blockades: [{ ...later, back: undefined }, lasting] })).gaps.map((gap) => [gap.check, gap.url]), [["site-answered", "https://site.nl/verboden"]]);
+});
+
 test("the gate warns, without a gap, for each tagged pdf whose tag text was not read", () => {
   const document = (label: string, pdf: { tagged: boolean; tagTextRead: boolean } | undefined) => ({ label, item: { url: `https://site.nl/${label}.pdf` }, facts: { status: "read", ...(pdf ? { pdf } : {}) } });
   const checked = gateChecks(gateRun([gatePage("P1", "https://site.nl/")], { documents: [document("D01", { tagged: true, tagTextRead: false }), document("D02", { tagged: true, tagTextRead: true }), document("D03", { tagged: false, tagTextRead: false }), document("D04", undefined)] as unknown as RunData["documents"] }));
@@ -812,7 +830,11 @@ test("the gate sends a run to the sweep for what a new sweep closes, without spe
   assert.deepEqual([left.next, left.gaps.length, left.degradedLimitations.length], ["proceed", 0, 1]);
   assert.match(left.degradedLimitations[0]!.missingNl, /^Na 2 keer terug naar de verkenner nog open: /);
   const refused = { ...gap("site-answered"), measured: { origin: "https://site.nl" } };
-  assert.equal(afterEveryReturn("stop", "complete", [refused], pages as never).next, "stop", "a site that refuses the run leaves nothing to judge");
+  // A refusal never throws away the verdicts of the pages that did load: what stayed unmeasured becomes a limitation.
+  const withPages = afterEveryReturn("stop", "complete", [refused], pages as never);
+  assert.deepEqual([withPages.next, withPages.gaps.length, withPages.degradedLimitations.length], ["proceed", 0, 1]);
+  assert.match(withPages.degradedLimitations[0]!.missingNl, /^Na 2 keer terug naar de verkenner nog open: /);
+  assert.equal(afterEveryReturn("stop", "complete", [refused], [] as never).next, "stop", "a refusal that left no page to measure leaves nothing to judge");
   const unloaded = ["P1", "P2"].map((page) => ({ ...gap("pages-loaded"), page }));
   assert.equal(afterEveryReturn("stop", "complete", unloaded, pages as never).next, "stop", "neither does a sample that mostly did not load");
   assert.equal(afterEveryReturn("explore", "complete", [gap("tab-reach")], pages as never).next, "explore", "a return still left is taken");
