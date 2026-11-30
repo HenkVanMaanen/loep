@@ -27,6 +27,9 @@ const PAUSED_NL = 'storing van het model, run gepauzeerd; start de werkstroom op
 // The site does not answer (`pending` says siteOutage, or an agent heard it from its session): the workflow pauses as well,
 // and an agent that stopped for it counts no attempt.
 const SITE_PAUSED_NL = 'storing van de site, run gepauzeerd; start de werkstroom opnieuw als de site weer antwoordt (pending zegt het)'
+// The site answered 429 and is not asked anything until its pause is over (`pending` says sitePause): every agent that
+// would start now is refused anyway, so the workflow waits too.
+const TRAFFIC_PAUSED_NL = 'de site vroeg om minder verkeer, run gepauzeerd; start de werkstroom opnieuw als de pauze over is (pending zegt het)'
 // Only the answer the prompt asks for counts, or the message of loep that starts with it: a report that says there was
 // "geen storing van de site" is a report, and no outage.
 // The budget for sending is about to run out: only a person can raise it, and what is sent after it is gone stays open.
@@ -37,6 +40,7 @@ const SITE_DOWN = /^\W*storing van de site(?::|\W*$)/i
 // A quote or a capital the stand puts around those words still counts: a warning missed is worse than a pause too many.
 const FROM_PENDING = {
   siteOutage: /^\W*storing van de site: /i,
+  sitePause: /^\W*de site vroeg om minder verkeer: /i,
   sendingLow: /^\W*nog \d+ van \d+ verzendingen naar /i,
   voiceover: /^\W*LET OP: de virtuele Mac met VoiceOver /i,
 }
@@ -82,6 +86,7 @@ const PENDING = {
     verifiers: { type: 'array', items: ITEM },
     finishers: { type: 'array', items: ITEM },
     siteOutage: { type: 'string', description: 'alleen als de site een storing heeft' },
+    sitePause: { type: 'string', description: 'alleen als de site om minder verkeer vroeg en de pauze nog loopt' },
     sendingLow: { type: 'string', description: 'alleen als het budget voor versturen bijna op is' },
     voiceover: { type: 'string', description: 'alleen als de virtuele Mac met VoiceOver is ingericht maar niet voorleest' },
     again: { type: 'array', items: { type: 'string' }, description: 'alleen bij done: criteria die een nieuwe afmaakronde kunnen krijgen, na een storing van de site of omdat een andere afmaakronde er iets aan doorgaf' },
@@ -93,7 +98,7 @@ const PENDING = {
 function shell(commands, round) {
   const numbered = commands.map((command, index) => `${index + 1}. ${command}`).join('\n')
   return tryAgent(
-    `Voer in een shell precies deze commando's uit, elk één keer, na elkaar, en doe verder niets. Lees geen bestanden en wijzig niets. ${NEVER_OPEN}\n${numbered}\nHet laatste commando drukt één JSON-object af met de sleutels phase, walks, judges, verifiers en finishers, en soms siteOutage, sendingLow of again. Geef dat object ongewijzigd terug als je antwoord. Mislukt een commando, geef dan phase "error" terug met lege lijsten en in note de foutmelding.`,
+    `Voer in een shell precies deze commando's uit, elk één keer, na elkaar, en doe verder niets. Lees geen bestanden en wijzig niets. ${NEVER_OPEN}\n${numbered}\nHet laatste commando drukt één JSON-object af met de sleutels phase, walks, judges, verifiers en finishers, en soms siteOutage, sitePause, sendingLow of again. Geef dat object ongewijzigd terug als je antwoord. Mislukt een commando, geef dan phase "error" terug met lege lijsten en in note de foutmelding.`,
     withModel('stand', { schema: PENDING, label: `stand ${round}`, phase: 'Stand', effort: 'low' }),
   )
 }
@@ -163,6 +168,7 @@ let voiceover = null
 let attempted = []
 let last = null
 let paused = null
+let trafficPaused = false
 let rounds = 0
 // Criteria that get a new finishing round once the site answers again after an outage, or because another finishing round passed them something: once per start of the workflow.
 let again = []
@@ -187,6 +193,7 @@ for (let round = 1; round <= MAX_ROUNDS; round++) {
   again = []
   const state = asked.result
   const siteOutage = fromPending(state, 'siteOutage')
+  const sitePause = fromPending(state, 'sitePause')
   const sendingLow = fromPending(state, 'sendingLow')
   const voiceoverNow = fromPending(state, 'voiceover')
   const againNow = Array.isArray(state.again) ? state.again.filter((id) => typeof id === 'string' && CRITERION.test(id)) : []
@@ -194,6 +201,19 @@ for (let round = 1; round <= MAX_ROUNDS; round++) {
   if (state.phase === 'error') {
     log(`stand ${round}: fout ${state.note}`)
     history.push({ round, phase: 'error', note: state.note || null })
+    break
+  }
+  // A pause or an outage that still runs is no moment to ask for the finishing round that `again` offers, also when
+  // the run is done (#749, review).
+  if (sitePause) {
+    paused = `${TRAFFIC_PAUSED_NL} (stand ${round}: ${sitePause})`
+    trafficPaused = true
+    history.push({ round, phase: 'pauze na een 429', note: sitePause })
+    break
+  }
+  if (siteOutage) {
+    paused = `${SITE_PAUSED_NL} (stand ${round}: ${siteOutage})`
+    history.push({ round, phase: 'storing van de site', note: siteOutage })
     break
   }
   if (state.phase === 'done' && againNow.length > 0 && !askedAgain) {
@@ -205,11 +225,6 @@ for (let round = 1; round <= MAX_ROUNDS; round++) {
   }
   if (state.phase === 'done') {
     history.push({ round, phase: 'done' })
-    break
-  }
-  if (siteOutage) {
-    paused = `${SITE_PAUSED_NL} (stand ${round}: ${siteOutage})`
-    history.push({ round, phase: 'storing van de site', note: siteOutage })
     break
   }
   // The virtual Mac is set up but VoiceOver does not read: the run goes on as without, and whoever leads hears it once (#565).
@@ -256,7 +271,7 @@ for (let round = 1; round <= MAX_ROUNDS; round++) {
 // A start after the pause gives each of them at most one attempt more, which errs on the side of trying.
 if (paused) {
   log(paused)
-  last = 'storing'
+  last = trafficPaused ? 'pauze' : 'storing'
 }
 // Twenty rounds without the toolbox saying it is done: the run is not finished, and that is said, not left to be guessed (#318).
 const stopped = !paused && rounds === MAX_ROUNDS && last !== 'done' && last !== 'error' ? `na ${MAX_ROUNDS} rondes nog niet klaar (laatste fase: ${last}); draai pending om te zien wat er nog open staat, en start de werkstroom opnieuw` : null

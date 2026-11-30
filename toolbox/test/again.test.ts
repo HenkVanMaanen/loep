@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readDossierInFull } from "./fixtures/dossier-reads.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -37,9 +37,9 @@ const write = (path: string, value: unknown): void => {
 };
 let made = 0;
 /** A recorded observation, as a session writes it. */
-const observe = (session: string, command: string, error: string | null = null): string => {
+const observe = (session: string, command: string, error: string | null = null, time: string | null = null): string => {
   const id = `${session}-${String(++made).padStart(4, "0")}`;
-  write(join("observations", session, `${String(made).padStart(4, "0")}.json`), { id, command, error, state: { id: "s1", start: { url: HOME }, steps: [] }, target: null, page: { url: HOME }, result: {} });
+  write(join("observations", session, `${String(made).padStart(4, "0")}.json`), { id, command, error, ...(time ? { time } : {}), state: { id: "s1", start: { url: HOME }, steps: [] }, target: null, page: { url: HOME }, result: {} });
   return id;
 };
 const digitsOf = (id: string): string => id.replaceAll(".", "");
@@ -97,14 +97,18 @@ test("a part of the site that did not load gets a finishing round, and stays ope
 
   // The finisher tries again, twice and in more than one way, and the part still does not load.
   const session = "a-243";
-  const look = observe(session, "look");
-  const failed = observe(session, "open", "page.goto: Timeout 45000ms exceeded");
+  // What the finisher measured, and when: a pause the site asked for ends a minute later, so both measurements are from during it.
+  const pauseEnd = Date.now() - 60_000;
+  const look = observe(session, "look", null, new Date(pauseEnd - 120_000).toISOString());
+  const failed = observe(session, "open", "page.goto: Timeout 45000ms exceeded", new Date(pauseEnd - 60_000).toISOString());
+  // A look at the rest of the site, after the pause: it is in the verdict, but the open point does not rest on it.
+  const later = observe(session, "look", null, new Date(pauseEnd + 60_000).toISOString());
   const still: Verdict = {
     criterion: CRITERIA.unreachable,
     outcome: "cantTell",
     rule: "R9",
     summaryNl: "Het chatvenster laadde ook bij de aanvullende meting niet; de rest is gemeten.",
-    observations: [seen([look, failed], "open")],
+    observations: [seen([look, failed, later], "open")],
     findings: [],
     missingNl: [UNREACHABLE],
     finish: { points: [{ point: 1, settled: false, howNl: "Het chatvenster in de pagina en los geopend; het laadde niet.", evidence: [look, failed] }], coverageNl: "Gemeten op 2 van de 2 pagina's, zonder het chatvenster.", findings: [] },
@@ -124,6 +128,28 @@ test("a part of the site that did not load gets a finishing round, and stays ope
   const back = await instrumentPending(dir);
   assert.deepEqual([back.phase, back.again, briefPending(back).again], ["done", [CRITERIA.unreachable], [CRITERIA.unreachable]]);
   assert.match(back.noteNl, /Zet een nieuwe afmaakronde klaar met tasks --again 2\.4\.3 en draai daarna pending\.$/);
+  rmSync(join(dir, BLOCKADES_FILE));
+
+  // The same after a pause the site asked for (#749): what was measured during the pause is asked for again once it is over.
+  const pause = (until: number): void => write(BLOCKADES_FILE, { origins: [{ origin: "https://www.example.nl", reason: "429", at: new Date(until - 300_000).toISOString(), until: new Date(until).toISOString(), url: HOME }] });
+  pause(pauseEnd);
+  const afterPause = await instrumentPending(dir);
+  assert.deepEqual([afterPause.phase, afterPause.again, afterPause.sitePause], ["done", [CRITERIA.unreachable], undefined]);
+  // The stamp says when the verdict was written, not when the site was measured: a verdict stamped after the pause ended,
+  // resting on what was measured during it, comes back too (#749, review).
+  for (const name of readdirSync(join(dir, "verdicts", CRITERIA.unreachable)).filter((entry) => entry.endsWith(".stamp.json"))) {
+    const path = join("verdicts", CRITERIA.unreachable, name);
+    const stamp = JSON.parse(readFileSync(join(dir, path), "utf8")) as Record<string, unknown>;
+    write(path, { ...stamp, stampedAt: new Date(pauseEnd + 3_600_000).toISOString() });
+  }
+  assert.deepEqual((await instrumentPending(dir)).again, [CRITERIA.unreachable], "wat tijdens de pauze is gemeten komt terug, ook als het oordeel erna is geschreven en later nog iets anders bekeek");
+  pause(Date.now() + 300_000);
+  const during = await instrumentPending(dir);
+  assert.equal(during.again, undefined, "een pauze die nog loopt vraagt geen nieuwe ronde");
+  assert.ok(during.sitePause, "pending zegt dat de site om minder verkeer vroeg, ook nu de run klaar is");
+  // An origin refused for the rest of the run answers nowhere near as soon as a round would need it (#749, review).
+  write(BLOCKADES_FILE, { origins: [{ origin: "https://www.example.nl", reason: "429", at: new Date().toISOString(), until: null, url: HOME }] });
+  assert.equal((await instrumentPending(dir)).again, undefined, "een origin die voor de rest van de run weigert vraagt geen nieuwe ronde");
   rmSync(join(dir, BLOCKADES_FILE));
 
   // evaluate counts it as not established by the evaluation, and the report says what did not load and when.
