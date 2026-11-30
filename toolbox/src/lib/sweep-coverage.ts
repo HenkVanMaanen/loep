@@ -35,7 +35,14 @@ const MEASUREMENT_FAILED = /geen antwoord binnen \d+ seconden|crash|Timeout \d+ 
 const MODEL_FAILED = /^\s*(?:stap \d+ \(|de verkenner kon\b)/i;
 
 /** "sweep" when a new sweep can close a gap with this reason. */
+/** A state that was not reached because the run is not asking that origin now: a pause after a 429 or failed navigations, or the rest of the run. */
+const REFUSED_BY_BLOCKADE = /is niet opgevraagd/;
+/** The origin was given up for the rest of the run: the run-level site-answered gap covers what it cost, not each state. */
+export const REFUSED_FOR_RUN = /de rest van de run niets meer/;
+
 export function fixedByReason(reasonNl: string | null | undefined): "sweep" | "explorer" {
+  // A pause is the site asking for quiet, not the model: a later sweep can measure the state.
+  if (reasonNl && REFUSED_BY_BLOCKADE.test(reasonNl)) return "sweep";
   return reasonNl && !MODEL_FAILED.test(reasonNl) && MEASUREMENT_FAILED.test(reasonNl) ? "sweep" : "explorer";
 }
 
@@ -70,7 +77,8 @@ export function sweepCoverageGaps(run: RunData): { coverage: SweepCoverageGap[];
     if (missing.length > 0) coverage.push({ check: "coverage", page: null, url: state.url, state: state.id, missingNl: `In deze toestand ontbreken metingen: ${missing.join(", ")}. Draai collect opnieuw.`, measured: { missing }, fixedBy: "sweep" });
     // A component that did not open on one of its page types: the recipe or the postcondition does not hold there, or the component is not on
     // that page type. Either way the model is wrong for that page type, so it goes back to the explorer, who can also accept it as how the site is.
-    for (const row of (state.perPageType ?? []).filter((entry) => !entry.reached)) coverage.push({ check: NOT_OPENED_ON_PAGE_TYPE, page: run.pages.find((page) => page.item.url === row.url)?.label ?? null, url: row.url, state: state.id, component: state.modelId, missingNl: `Het onderdeel ging op het paginatype "${row.pageType}" niet open in een staand venster: ${row.reasonNl ?? "geen reden vastgelegd"}. Voor dat paginatype is het geopende onderdeel niet vastgelegd. ${notOpenedAdviceNl(row.reasonNl)}`, fixedBy: fixedByReason(row.reasonNl) });
+    // A row the run was refused for the rest of it is no problem of the model: the site-answered gap covers that origin.
+    for (const row of (state.perPageType ?? []).filter((entry) => !entry.reached && !REFUSED_FOR_RUN.test(entry.reasonNl ?? ""))) coverage.push({ check: NOT_OPENED_ON_PAGE_TYPE, page: run.pages.find((page) => page.item.url === row.url)?.label ?? null, url: row.url, state: state.id, component: state.modelId, missingNl: `Het onderdeel ging op het paginatype "${row.pageType}" niet open in een staand venster: ${row.reasonNl ?? "geen reden vastgelegd"}. Voor dat paginatype is het geopende onderdeel niet vastgelegd. ${notOpenedAdviceNl(row.reasonNl)}`, fixedBy: fixedByReason(row.reasonNl) });
     for (const entry of state.variantsNotReached ?? []) warnings.push({ check: "state-not-reopened", page: null, url: state.url, state: state.id, missingNl: `De toestand ging geen tweede keer open voor ${entry.variant}: ${entry.reasonNl ?? "geen reden vastgelegd"}. Die meting ontbreekt voor deze toestand.` });
   }
 
