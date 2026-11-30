@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type { Site } from "./backlog.ts";
 import { chooseBackend, regieArgs, regieEnvOf } from "./backend.ts";
@@ -41,7 +41,33 @@ export interface SiteRunOptions {
 
 export const statePath = (): string => join(stateDir(), "state.json");
 export const transcriptPath = (site: { slug: string }): string => join(siteDir(site.slug), "transcript.jsonl");
-export const lockPath = (): string => join(stateDir(), "run.lock");
+/**
+ * The lock of one site: two sites have their own run and their own folder, and so their own lock (#759).
+ * The locks live in a folder of their own, so a site whose slug looks like a lock file (`run-x.lock`)
+ * cannot turn the path of another site into a folder (#760).
+ */
+export const lockPath = (slug: string): string => join(stateDir(), "locks", `run-${slug}.lock`);
+
+/**
+ * Every lock loep knows: the sites that run now, as far as another loep can see. A per-site lock under
+ * the old name in the state directory itself counts too; the single `run.lock` of versions before the
+ * per-site locks is not read.
+ */
+export const lockPaths = (): string[] => {
+  const dir = stateDir();
+  if (!existsSync(dir)) return [];
+  const locks: string[] = [];
+  const locksDir = join(dir, "locks");
+  if (existsSync(locksDir)) {
+    for (const name of readdirSync(locksDir)) {
+      if (/^run-.+\.lock$/.test(name)) locks.push(join(locksDir, name));
+    }
+  }
+  for (const name of readdirSync(dir)) {
+    if (/^run-.+\.lock$/.test(name)) locks.push(join(dir, name));
+  }
+  return locks;
+};
 
 /** What is wrong with the free space, or null when a run may begin. */
 export function spaceProblemNl(free: number | null): string | null {

@@ -69,14 +69,29 @@ Elke stap die een run vraagt neemt in plaats van `--run <run>` ook de site zelf:
 
 ```
 loep run                  # één site, in de orde van het bestand
-loep run --sites 3        # drie na elkaar
+loep run --sites 3        # drie sites, tot drie tegelijk
 loep run --only voorbeeld.nl
 loep run --only voorbeeld.nl --new
 ```
 
+Elke site heeft zijn eigen run en zijn eigen slot, dus een tweede `loep run` in een ander venster botst alleen als het om dezelfde site gaat. Hoeveel sites er naast elkaar mogen, hangt af van de machine: `LOEP_MAX_SITES` zegt het, standaard drie, want drie browsers tegelijk was in de praktijk het maximum. Is dat aantal bezet, dan zegt `loep run` welke sites het bezet houden en start er niets.
+
+De breedte mag ook van het tijdstip afhangen. Zet daarvoor `~/onderzoeken/.loep/breedte.json` neer: per venster hoeveel sites er naast elkaar mogen. `van` en `tot` zijn tijden, `dagen` is `alle`, `werkdagen`, `weekend` of een lijst dagen, en een venster dat opent na het sluiten loopt door middernacht. `standaard` geldt buiten elk venster. De machine blijft de bovengrens: een hoger getal uit het schema wordt door `LOEP_MAX_SITES` afgekapt. Een run leest de breedte één keer bij de start, dus een run die in een smal venster begon groeit niet mee wanneer het brede begint.
+
+```json
+{
+  "standaard": 3,
+  "vensters": [
+    { "van": "08:00", "tot": "18:00", "dagen": "werkdagen", "sites": 2 },
+    { "van": "18:00", "tot": "08:00", "dagen": "werkdagen", "sites": 6 },
+    { "van": "00:00", "tot": "00:00", "dagen": "weekend", "sites": 6 }
+  ]
+}
+```
+
 Een tempo zet je ook bij het toevoegen: `loep add <url> --navigation-delay 2`.
 
-loep pakt een slot, start de regie op de gekozen agent en leest de stream voor de voortgang: `inventory`, `gate`, `waves`. Een site die op een mens wacht houdt de rest niet tegen. Elke site krijgt één map voor zijn run: `~/onderzoeken/<slug>/<datum>/`. Een tweede start op dezelfde dag gaat verder in dezelfde map, want de run zelf zegt waar hij staat.
+loep pakt het slot van de site, start de regie op de gekozen agent en leest de stream voor de voortgang: `inventory`, `gate`, `waves`. Een site die op een mens wacht houdt de rest niet tegen. Elke site krijgt één map voor zijn run: `~/onderzoeken/<slug>/<datum>/`. Een tweede start op dezelfde dag gaat verder in dezelfde map, want de run zelf zegt waar hij staat.
 
 Een regie die een subagent start en haar beurt teruggeeft, wacht daarop; zonder ingrijpen stopt `claude -p` zo'n subagent na tien minuten en blijft er een half onderzoek achter. loep zet die grens op zes uur en start, als een beurt toch zonder vraag en zonder zegel eindigt, zelf de volgende beurt, tot twintig keer, alleen zolang de run groeit en alleen zolang er 15 GB vrij is. Hervat je zelf, dan begint die telling opnieuw. Een run telt pas als klaar wanneer `audit verify` zegt dat het zegel klopt met wat er staat: een zegel van voor een antwoord telt niet.
 
@@ -126,7 +141,7 @@ loep dev meting --only lindewaard
 
 Na een verzegelde run zet loep het rapport zelf buiten de run, met de opdracht `audit handout` van de toolbox: `~/onderzoeken/meting/rapporten/rapport-lindewaard-2026-11-23-concept.pdf` en de korte versie en de html ernaast. De naam zegt de site zoals loep die kent, niet de host van de url, want `rapport-127.0.0.1-4710` leest niet.
 
-loep zet de twee testwebsites zelf in de backlog van de meting, met de aantekening waar elke site voor dient. Antwoordt een van de twee niet, dan stopt loep voordat er een agent begint, met de opdracht om de testsite te starten. Een meting heeft een eigen slot, dus ze houdt een run van echte sites niet tegen; draai ze wel niet tegelijk, want ze delen de machine en de browsers.
+loep zet de twee testwebsites zelf in de backlog van de meting, met de aantekening waar elke site voor dient. De twee gaan één voor één, zodat de meting meet wat loep doet en niet hoeveel de machine naast elkaar aankan. Antwoordt een van de twee niet, dan stopt loep voordat er een agent begint, met de opdracht om de testsite te starten. Een meting heeft een eigen slot, dus ze houdt een run van echte sites niet tegen; draai ze wel niet tegelijk, want ze delen de machine en de browsers.
 
 Naast deze meting met agents is er de regressietoets zonder taalmodel die de pijplijn zelf draait: `just sweep-check`. Die telt of elk ingebouwd gebrek in het dossier staat, zonder taalmodel en zonder een agent.
 
@@ -136,6 +151,7 @@ Naast deze meting met agents is er de regressietoets zonder taalmodel die de pij
 |---|---|
 | De backlog | `~/onderzoeken/backlog.yaml` |
 | De stand, per site | `~/onderzoeken/.loep/state.json` |
+| De slots van de sites die lopen | `~/onderzoeken/.loep/locks/` |
 | De vraag, het transcript, het log | `~/onderzoeken/.loep/<slug>/` |
 | De run van loep | `~/onderzoeken/<slug>/<datum>/` |
 | De rapporten | `~/onderzoeken/rapporten/` |

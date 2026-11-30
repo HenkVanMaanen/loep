@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 import { writeAtomic } from "./atomic.ts";
@@ -92,29 +93,69 @@ export function siteState(state: State, slug: string): SiteState {
   return { ...emptySite(slug), ...state.sites[slug], slug };
 }
 
-/** How long a writer waits for the state, in attempts of ten milliseconds: a write is short, and one that never comes free is a defect. */
-const STATE_LOCK_TRIES = 300;
+/** Wait without a timer, for the short lock around the state file. */
+const pauseSync = (ms: number): void => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** A lock older than this belongs to a writer that is gone, or to one that is suspended. */
+const STATE_LOCK_STALE_MS = 10_000;
+/** Longer than the stale threshold, so a writer waits for a takeover instead of giving up before one. */
+const STATE_LOCK_DEADLINE_MS = 30_000;
 
 /**
- * One writer at a time for the whole file. Every site lives in it, and a writer that read it before
- * another wrote its site would put that write back: `stop` cleans up an orphan while a run starts its
- * next site, and the run would then be without a regie it has (#748, review). A lock of a process that
- * is gone is taken over, as the lock of the runner is.
+ * Hold the state file while one site is changed in it. Two loep that run sites beside each other both
+ * write the whole file back, and without this the second write drops the first (#759). The lock is a file
+ * next to it, so it works between processes; one left by a process that died is taken over after ten seconds.
+ *
+ * The holder writes a token in the file and releases only that token. A holder that fell asleep for longer
+ * than the stale threshold has lost the lock to another writer by the time it wakes, and must not throw
+ * that writer's lock away. Its snapshot can still land over the newer one; the token keeps the lock itself
+ * in the hands of the writer that owns it.
  */
-function withStateLock<T>(path: string, body: () => T): T {
+export function withStateLock<T>(path: string, body: () => T): T {
   const lock = `${path}.lock`;
-  for (let attempt = 0; attempt < STATE_LOCK_TRIES; attempt += 1) {
-    const taken = acquireLock(lock, null);
-    if (taken.ok) {
+  mkdirSync(dirname(lock), { recursive: true });
+  const token = `${process.pid}-${randomUUID()}`;
+  const deadline = Date.now() + STATE_LOCK_DEADLINE_MS;
+  for (;;) {
+    try {
+      const handle = openSync(lock, "wx", 0o600);
       try {
-        return body();
+        writeSync(handle, `${token}\n`);
       } finally {
-        releaseLock(lock);
+        closeSync(handle);
       }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > STATE_LOCK_STALE_MS) {
+          // Move the stale file to a name of our own before removing it: two waiters that both saw it stale
+          // would otherwise both unlink the same path, and the second would remove the fresh lock of the first.
+          const moved = `${lock}.${process.pid}-${randomUUID()}.stale`;
+          renameSync(lock, moved);
+          unlinkSync(moved);
+        }
+      } catch {
+        // Another waiter moved the stale lock first, or it went away; the next attempt takes the lock.
+      }
+      if (Date.now() > deadline) throw new Error(`de staat is vergrendeld (${lock}); een ander loep schrijft er nu in`);
+      pauseSync(50);
     }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
   }
-  throw new Error(`de staat ${path} is niet te schrijven: ${lock} is al ${STATE_LOCK_TRIES / 100} seconden in gebruik`);
+  try {
+    return body();
+  } finally {
+    releaseStateLock(lock, token);
+  }
+}
+
+/** Let go of the state lock, but only when it is still the one this writer took. */
+export function releaseStateLock(lock: string, token: string): void {
+  try {
+    if (readFileSync(lock, "utf8").trim() === token) unlinkSync(lock);
+  } catch {
+    // The lock went away, or another writer took it over as stale; either way it is not ours to remove.
+  }
 }
 
 /** Change what loep knows about one site and write it back. */
