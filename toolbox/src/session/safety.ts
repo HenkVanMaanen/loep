@@ -757,38 +757,51 @@ async function linkRefused(scope: Scope, guard: Guard, request: Request): Promis
  * the answers to document requests and stop a redirect that leads out of the scope before it is followed.
  */
 export async function guardRedirects(page: Page, scope: Scope, guard: Guard): Promise<void> {
-  const enable = (cdp: CDPSession): Promise<unknown> => cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Response" }] });
-  const watch = async (cdp: CDPSession): Promise<void> => {
-    cdp.on("Fetch.requestPaused", (event) => {
-      const location = event.responseHeaders?.find((header) => header.name.toLowerCase() === "location")?.value;
-      const status = event.responseStatusCode ?? 0;
-      let leaves = false;
-      if (status >= 300 && status < 400 && location) {
-        const target = new URL(location, event.request.url).href;
-        const excluded = excludedPageNl(scope, target);
-        leaves = !inScope(scope, target) || excluded !== null;
-        if (leaves) guard.blocked.push({ at: new Date().toISOString(), kind: "scope", method: "GET", url: `${target.slice(0, MAX_URL)} (doorverwijzing vanaf ${event.request.url.slice(0, 120)})`, resourceType: "document", redirect: true, ...(excluded ? { reasonNl: excluded } : {}) });
-      }
-      const done = leaves ? cdp.send("Fetch.failRequest", { requestId: event.requestId, errorReason: "BlockedByClient" }) : cdp.send("Fetch.continueRequest", { requestId: event.requestId });
-      done.catch(() => undefined);
+  // A session and a step of the sweep can both ask for the watch of one page; a second Fetch session would pause every answer twice.
+  // The promise is kept so a second caller waits for the same installation, and it is dropped again when the installation fails.
+  const known = watchedPages.get(page);
+  if (known) return known;
+  const install = (async (): Promise<void> => {
+    const enable = (cdp: CDPSession): Promise<unknown> => cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Response" }] });
+    const watch = async (cdp: CDPSession): Promise<void> => {
+      cdp.on("Fetch.requestPaused", (event) => {
+        const location = event.responseHeaders?.find((header) => header.name.toLowerCase() === "location")?.value;
+        const status = event.responseStatusCode ?? 0;
+        let leaves = false;
+        if (status >= 300 && status < 400 && location) {
+          const target = new URL(location, event.request.url).href;
+          const excluded = excludedPageNl(scope, target);
+          leaves = !inScope(scope, target) || excluded !== null;
+          if (leaves) guard.blocked.push({ at: new Date().toISOString(), kind: "scope", method: "GET", url: `${target.slice(0, MAX_URL)} (doorverwijzing vanaf ${event.request.url.slice(0, 120)})`, resourceType: "document", redirect: true, ...(excluded ? { reasonNl: excluded } : {}) });
+        }
+        const done = leaves ? cdp.send("Fetch.failRequest", { requestId: event.requestId, errorReason: "BlockedByClient" }) : cdp.send("Fetch.continueRequest", { requestId: event.requestId });
+        done.catch(() => undefined);
+      });
+      await enable(cdp);
+    };
+    await watch(await page.context().newCDPSession(page));
+    // An embedded frame that the browser runs in a process of its own answers on a session of its own; the session of the page does not see what such a frame asks for.
+    const own = new Map<Frame, CDPSession>();
+    page.on("framenavigated", (frame) => {
+      if (frame === page.mainFrame()) return;
+      void (async () => {
+        const seen = own.get(frame);
+        if (seen && (await enable(seen).then(() => true, () => false))) return;
+        own.delete(frame);
+        const cdp = await page.context().newCDPSession(frame).catch(() => null);
+        if (!cdp) return;
+        own.set(frame, cdp);
+        await watch(cdp).catch(() => undefined);
+      })();
     });
-    await enable(cdp);
-  };
-  await watch(await page.context().newCDPSession(page));
-  // An embedded frame that the browser runs in a process of its own answers on a session of its own; the session of the page does not see what such a frame asks for.
-  const own = new Map<Frame, CDPSession>();
-  page.on("framenavigated", (frame) => {
-    if (frame === page.mainFrame()) return;
-    void (async () => {
-      const known = own.get(frame);
-      if (known && (await enable(known).then(() => true, () => false))) return;
-      own.delete(frame);
-      const cdp = await page.context().newCDPSession(frame).catch(() => null);
-      if (!cdp) return;
-      own.set(frame, cdp);
-      await watch(cdp).catch(() => undefined);
-    })();
-  });
+  })();
+  watchedPages.set(page, install);
+  try {
+    await install;
+  } catch (error) {
+    watchedPages.delete(page);
+    throw error;
+  }
 }
 
 /**
@@ -799,7 +812,12 @@ export async function guardRedirects(page: Page, scope: Scope, guard: Guard): Pr
  * everything that is not a plain navigation inside the scope to that guard.
  */
 export async function guardRedirectsByRoute(context: BrowserContext, scope: Scope, guard: Guard): Promise<void> {
-  await context.route("**/*", async (route) => {
+  // The watch belongs to the context, so it is installed once, with the guard and the scope of the first caller.
+  // A failed installation is dropped again, so a later page on the same context can try it anew.
+  const known = watchedByRoute.get(context);
+  if (known) return known;
+  const install = context.route("**/*", async (route) => {
+
     const request = route.request();
     if (!request.isNavigationRequest() || request.method() !== "GET" || !/^https?:/.test(request.url()) || !inScope(scope, request.url()) || logsOut(request.url())) return route.fallback();
     if (await linkRefused(scope, guard, request)) return route.fulfill(REFUSED_ANSWER);
@@ -819,7 +837,46 @@ export async function guardRedirectsByRoute(context: BrowserContext, scope: Scop
       // The page went away while the answer was on its way; there is nobody left to answer.
       return route.abort("failed").catch(() => undefined);
     }
-  });
+  }).then(() => undefined);
+  watchedByRoute.set(context, install);
+  try {
+    await install;
+  } catch (error) {
+    watchedByRoute.delete(context);
+    throw error;
+  }
+}
+
+/** Pages whose redirects the protocol session watches, with the installation, so a second caller waits for it instead of installing twice. */
+const watchedPages = new WeakMap<Page, Promise<void>>();
+/** Contexts whose redirects the route watches, with the installation; see `watchedPages`. */
+const watchedByRoute = new WeakMap<BrowserContext, Promise<void>>();
+/** Contexts on which a window that a page opens is closed, so that it is closed once and not on every call (#739). */
+const watchedContexts = new WeakSet<BrowserContext>();
+
+/**
+ * Watch the redirects of a page the way a session does, in the browser the run has. A command of
+ * the sweep opens a page with the handler of `newContext`, which a step of a redirect does not pass;
+ * a click in a recipe that sends the page on to a part the run leaves out would open it anyway.
+ * Call it before the first navigation of the page: the redirect of a load is watched only from then on.
+ */
+export async function watchRedirectsOn(page: Page, scope: Scope, guard: Guard): Promise<void> {
+  const context = page.context();
+  if (!watchedContexts.has(context)) {
+    watchedContexts.add(context);
+    // A window beside the page is no part of the sweep: close it as soon as it is there, as a session closes what
+    // its page opens. The browser reports the window only once its first navigation has started, so a redirect of
+    // that navigation has been asked for before the window closes; a watch on the window would come too late.
+    context.on("page", (opened) => {
+      void opened
+        .opener()
+        .then((opener) => (opener ? opened.close() : undefined))
+        .catch(() => undefined);
+    });
+  }
+  if (context.browser()?.browserType().name() === "chromium") return guardRedirects(page, scope, guard);
+  // The route of the context covers every page on it, a popup included.
+  return guardRedirectsByRoute(context, scope, guard);
 }
 
 /** What a person who receives a message from a run reads first: that it is a test by loep and needs no answer. */

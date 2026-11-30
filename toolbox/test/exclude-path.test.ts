@@ -8,7 +8,7 @@ import { startFixture, type FixtureServer } from "../fixtures/serve.ts";
 import { launchBrowser, newContext } from "../src/browser/session.ts";
 import { inventory, type Inventory } from "../src/commands/inventory.ts";
 import { excludedBy, excludedPathNl, excludedPathsOfRun, parseExcludedPath } from "../src/lib/origins.ts";
-import { excludedPageNl, guardContext, guardRedirects, scopeForRun, setRunScope, type Guard } from "../src/session/safety.ts";
+import { excludedPageNl, guardContext, guardRedirects, guardRedirectsByRoute, scopeForRun, setRunScope, watchRedirectsOn, type Guard } from "../src/session/safety.ts";
 
 const site = "https://platform.example";
 
@@ -151,11 +151,13 @@ test("the start address may not lie below an excluded path", async () => {
 test("a redirect into an excluded path or a frame below one stays out of the inventory, and a session does not follow it", async (context) => {
   const seen: string[] = [];
   const page = (body: string): string => `<!doctype html><html lang="nl"><head><title>Pagina</title></head><body><main><h1>Pagina</h1>${body}</main></body></html>`;
-  const server = createServer((incoming, outgoing) => {
+  const server = createServer(async (incoming, outgoing) => {
     const path = new URL(incoming.url ?? "/", "http://x").pathname;
     seen.push(path);
-    if (path === "/omweg") return void outgoing.writeHead(302, { location: "/gebruikers/iemand" }).end();
-    const body = path === "/" ? `<a href="/omweg">Omweg</a> <a href="/raam">Raam</a> <a href="/gebr%75ikers/twee">Twee</a>` : path === "/raam" ? `<iframe title="Profiel" src="/gebruikers/drie"></iframe>` : `<p>${path}</p>`;
+    // A moment before the redirect, so that the watch of a new window is in place when the answer comes (#739, review).
+    if (path === "/omweg") return void (await new Promise((resolve) => setTimeout(resolve, 300)), outgoing.writeHead(302, { location: "/gebruikers/iemand" }).end());
+    if (path === "/venster") return void outgoing.writeHead(302, { location: "/gebruikers/iemand" }).end();
+    const body = path === "/" ? `<a href="/omweg">Omweg</a> <a href="#" onclick="window.open('/venster'); return false">Venster</a> <a href="/raam">Raam</a> <a href="/gebr%75ikers/twee">Twee</a>` : path === "/raam" ? `<iframe title="Profiel" src="/gebruikers/drie"></iframe>` : `<p>${path}</p>`;
     outgoing.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(page(body));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -190,6 +192,70 @@ test("a redirect into an excluded path or a frame below one stays out of the inv
       assert.deepEqual(seen.filter(below), [], "the session does not follow the redirect");
       assert.ok(guard.blocked.some((entry) => entry.redirect && /buiten de afbakening/.test(entry.reasonNl ?? "")), JSON.stringify(guard.blocked));
       await session.close();
+
+      // A command of the sweep clicks on a page it loaded itself, to close a blocker: a redirect into an excluded path is not followed there either (#739).
+      setRunScope(run);
+      const sweeping = await newContext(browser, { writes: null });
+      const sweepGuard: Guard = { blocked: [], outsideScopeLoaded: {}, sender: "test" };
+      try {
+        // De wacht staat er vóór de eerste navigatie: ook de omleiding van de load zelf wordt tegengehouden (#739, review).
+        const loaded = await sweeping.newPage();
+        await watchRedirectsOn(loaded, scope, sweepGuard);
+        seen.length = 0;
+        await loaded.goto(`${own}/omweg`).catch(() => null);
+        assert.deepEqual(seen.filter(below), [], "de veegronde volgt de omleiding van de load niet");
+        assert.ok(sweepGuard.blocked.some((entry) => entry.redirect && /buiten de afbakening/.test(entry.reasonNl ?? "")), JSON.stringify(sweepGuard.blocked));
+
+        const swept = await sweeping.newPage();
+        await watchRedirectsOn(swept, scope, sweepGuard);
+        await swept.goto(`${own}/`);
+        seen.length = 0;
+        await Promise.all([swept.waitForNavigation({ timeout: 3000 }).catch(() => null), swept.getByText("Omweg").click().catch(() => null)]);
+        assert.deepEqual(seen.filter(below), [], "the sweep does not follow the redirect a click leads to");
+        assert.ok(sweepGuard.blocked.some((entry) => entry.redirect && /buiten de afbakening/.test(entry.reasonNl ?? "")), JSON.stringify(sweepGuard.blocked));
+
+        // Een klik van een stap die een nieuw venster opent: de veegronde sluit dat venster, zoals een sessie (#739, review).
+        // De browser meldt het venster pas als zijn eerste navigatie begonnen is, dus wat dat venster vraagt is dan al
+        // onderweg; de veegronde houdt het niet open, maar kan die eerste omleiding niet meer tegenhouden.
+        {
+          const fresh = await sweeping.newPage();
+          await watchRedirectsOn(fresh, scope, sweepGuard);
+          await fresh.goto(`${own}/`);
+          seen.length = 0;
+          const [popup] = await Promise.all([sweeping.waitForEvent("page", { timeout: 5000 }).catch(() => null), fresh.getByText("Venster").click().catch(() => null)]);
+          assert.ok(popup, "er kwam een nieuw venster");
+          // Het venster gaat meteen dicht, zoals een sessie het sluit; het blijft niet open om gemeten te worden (#739, review).
+          for (let waited = 0; !popup!.isClosed() && waited < 3000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+          assert.ok(popup!.isClosed(), "het nieuwe venster is gesloten");
+        }
+
+        // Twee keer dezelfde wacht op één pagina pauzeert een antwoord niet twee keer (#739, review).
+        const doubled = await sweeping.newPage();
+        await watchRedirectsOn(doubled, scope, sweepGuard);
+        await watchRedirectsOn(doubled, scope, sweepGuard);
+        await doubled.goto(`${own}/`);
+        const redirects = sweepGuard.blocked.filter((entry) => entry.redirect).length;
+        await Promise.all([doubled.waitForNavigation({ timeout: 3000 }).catch(() => null), doubled.getByText("Omweg").click().catch(() => null)]);
+        assert.equal(sweepGuard.blocked.filter((entry) => entry.redirect).length, redirects + 1, "één wacht, één treffer");
+      } finally {
+        setRunScope(null);
+        await sweeping.close().catch(() => undefined);
+      }
+
+      // Dezelfde wacht zonder protocolsessie, zoals WebKit en Firefox hem krijgen: de route van het venster (#739, review).
+      const routedContext = await newContext(browser, { writes: null });
+      try {
+        const routeGuard: Guard = { blocked: [], outsideScopeLoaded: {}, sender: "test" };
+        await guardRedirectsByRoute(routedContext, scope, routeGuard);
+        const routed = await routedContext.newPage();
+        seen.length = 0;
+        await routed.goto(`${own}/omweg`).catch(() => null);
+        assert.deepEqual(seen.filter(below), [], "de routewacht volgt de omleiding niet");
+        assert.ok(routeGuard.blocked.some((entry) => entry.redirect), JSON.stringify(routeGuard.blocked));
+      } finally {
+        setRunScope(null);
+        await routedContext.close().catch(() => undefined);
+      }
     } finally {
       await browser.close();
     }
