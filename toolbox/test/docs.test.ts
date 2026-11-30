@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { EXPLORE_MAX_COMMANDS, EXPLORE_MAX_MINUTES } from "../src/commands/explore.ts";
 import { AUDIT_COMMANDS, HARNESS_COMMANDS, callName, cliCall, DEV_COMMANDS, NAMESPACES, STANDALONE_COMMANDS } from "../src/lib/commands.ts";
 import { MAX_RESWEEPS, MAX_RETURNS_TO_EXPLORER, SHEETS_PER_TASK } from "../src/commands/gate.ts";
+import { genderedLines } from "../src/lib/gender.ts";
 import { briefPending, BUDGETS, INSTRUMENT_FLOW, loadInstrumentIndex, PHASES, pointsToFinish, recordAttempts, skip, skipKindOf, skipped, skippedForOutage, TASK_FILES, unskip } from "../src/commands/instrument-tasks.ts";
 import { CEILINGS, EXTENSION, MEASURED_USE, REFERENCE_SITE_SIZE, WALK_STATES } from "../src/lib/budget.ts";
 import { FINISH_FACTOR, LOOK_COMMANDS, MEASURE_COMMANDS, NOT_SENT, openPoint, SESSION_COMMANDS } from "../src/lib/verdict.ts";
@@ -733,10 +734,7 @@ test("the example verdict in the tasks of judge, verifier and finisher is valid 
   }
 });
 
-/** A person in general: the reader, the visitor, the user, the owner, and "wie" or "iemand" for any of them. */
-const GENERIC_PERSON = /\b(bezoekers?|lezers?|gebruikers?|eigenaars?|onderzoekers?|iemand|wie)\b/i;
-/** The pronouns that give such a person a gender. "zijn" is also a verb, so only its possessive forms count. */
-const GENDERED = /\b(hij|hem)\b|\bzijn (eigen|handen)\b|\bwie zijn\b/i;
+/** The words of a person in general and the pronouns that gender them come from `src/lib/gender.ts`: the same recognition as `render` uses (#735). */
 /** Sentences where the pronoun is about a thing, not a person: they may stay. */
 const ABOUT_A_THING = [
   { file: "templates/bevinding.md", sentence: "bekijk hem in de pagina waar hij staat" },
@@ -745,18 +743,12 @@ const ABOUT_A_THING = [
   { file: "toolbox/src/session/daemon.ts", sentence: "wil je hem voortzetten" },
 ];
 
-/** The sentences of a text that call a person in general "hij", "hem" or "zijn": within one line, a pronoun after a person in the same or an earlier sentence. */
+/** The sentences of a text that call a person in general "hij", "hem" or "zijn", in the recognition that `render` notes with (#735). */
 function genderedPersons(file: string, text: string): string[] {
-  const found: string[] = [];
-  text.split("\n").forEach((line, index) => {
-    const sentences = line.split(/(?<=[.!?])\s+/);
-    sentences.forEach((sentence, at) => {
-      if (!GENDERED.test(sentence) || !sentences.slice(0, at + 1).some((before) => GENERIC_PERSON.test(before))) return;
-      if (ABOUT_A_THING.some((thing) => thing.file === file && sentence.includes(thing.sentence))) return;
-      found.push(`${file}:${index + 1}: ${sentence.trim().slice(0, 160)}`);
-    });
-  });
-  return found;
+  // Per regel, niet als rapport: een bronbestand heeft geen koppen die een alinea afsluiten, dus een persoon
+  // uit een vroege regel zou in de rest van het bestand blijven gelden.
+  return genderedLines(text, { allow: (hit) => ABOUT_A_THING.some((thing) => thing.file === file && hit.sentence.includes(thing.sentence)) })
+    .map((hit) => `${file}:${hit.line}: ${hit.sentence.slice(0, 160)}`);
 }
 
 test("no fixed text and no task calls a reader, visitor, user or owner hij, hem or zijn (#727)", () => {
