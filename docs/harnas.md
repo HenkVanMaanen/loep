@@ -8,7 +8,7 @@ loep schrijft nooit in de map van een run. Het zegel van loep dekt het bewijs da
 
 ## Installeren
 
-Het harnas zit in de toolbox; er is niets extra's te installeren. Het commando `loep` zelf maak je met `npm link` in `toolbox/`, één keer na het ophalen van de repository. Draai je loep liever zonder link, dan werkt `node toolbox/src/cli.ts` in plaats van `loep` overal in deze uitleg. Begin met `loep doctor`. Dat controleert wat een run nodig heeft: node, de toolbox, de werkstroom, de pluginversie, welke agent de regie wordt en waarom, de VLAM-routes, de vrije schijfruimte en de backlog. Onder 15 GB vrij begint loep geen run: `run` weigert dan met de vrije ruimte erbij, en `LOEP_MIN_FREE_GB` verzet die grens voor een machine waar je zelf oplet. Met `--routes` proeft `doctor` de VLAM-routes vooraf.
+Het harnas zit in de toolbox; er is niets extra's te installeren. Het commando `loep` zelf maak je met `npm link` in `toolbox/`, één keer na het ophalen van de repository. Draai je loep liever zonder link, dan werkt `node toolbox/src/cli.ts` in plaats van `loep` overal in deze uitleg. Begin met `loep doctor`. Dat controleert wat een run nodig heeft: node, de toolbox, de werkstroom, de pluginversie, welke agent de regie wordt en waarom, de VLAM-routes, de vrije schijfruimte, de backlog en of de stand nog leest. Onder 15 GB vrij begint loep geen run: `run` weigert dan met de vrije ruimte erbij, en `LOEP_MIN_FREE_GB` verzet die grens voor een machine waar je zelf oplet. Met `--routes` proeft `doctor` de VLAM-routes vooraf.
 
 ## Welke agent
 
@@ -105,9 +105,15 @@ Een run hoort bij één checkout. Hervat je hem in een andere versie, dan zegt l
 loep status              # de backlog met de stand van elke site
 loep status <site>       # de run, de laatste stap, de vraag
 loep log <site> [-f]     # wat de regie deed
+loep watch [<site>]      # één regel per gebeurtenis, tot er een mens nodig is
 loep pause <site>        # geen nieuwe beurt tot resume
 loep stop <site>         # de regie die nu loopt, stoppen als met Ctrl-C
+loep doctor <site>       # schijf, checkout en regie van de run
 ```
+
+Een run van uren hoef je niet via het transcript te volgen. `loep watch` leest de stand elke paar seconden en schrijft alleen wat verandert: de stap die de regie doet, een vraag, een rapport dat klaarstaat. Zonder site kijkt het naar de hele backlog. Zodra geen enkele site meer bezig is, stopt het. De exitcode is 0 als ook niets op een mens wacht, en 1 bij een vraag, een fout, een stilgezette run of een run waarvan het proces weg is.
+
+`loep doctor <site>` kijkt naar de run zelf in plaats van naar de machine: de vrije schijfruimte waaronder een volgende site weigert, of de checkout nog dezelfde is als waarin de run begon, en of de regie nog leeft. Dat is de vergelijking die `resume` doet, maar dan voordat je het probeert.
 
 ## Als loep om een mens stopt
 

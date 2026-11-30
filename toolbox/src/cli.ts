@@ -24,7 +24,8 @@ const USAGE = `loep <command> [options]
                                          It reads a run of any version, writes nothing in it and sends nothing
   session <commando>                     What an agent does in a browser window during the investigation:
                                          open, look, click, speak. loep session --help
-  add|run|status|pause|resume|stop|log|doctor The harness: loep over a list of sites, a regie per site, with a person
+  add|run|status|pause|resume|stop|log|watch|doctor
+                                         The harness: loep over a list of sites, a regie per site, with a person
                                          where only a person can decide. loep status says how every site stands
   dev <verb>                             The tool for whoever works on loep itself: procedures, compare, diff,
                                          calibrate, variant, compare-variants, usage, meting. loep dev --help
@@ -1227,7 +1228,7 @@ async function main(): Promise<void> {
       const { checkSeal } = await import("./commands/verify.ts");
       const { packRun, sizeNl, SUMMARY_FILE } = await import("./lib/pack.ts");
       const { readState, regieRuns, siteState } = await import("./harness/state.ts");
-      const { statePath } = await import("./harness/runner.ts");
+      const { statePath } = await import("./harness/paths.ts");
       const run = resolve(values.run);
       // A run is packed only when it is done: sealed, no question left for a person, and no regie that still writes.
       if (existsSync(join(run, "vraag.md"))) throw new Error("deze run wacht nog op een mens (vraag.md); pak alleen een klaar onderzoek in");
