@@ -208,7 +208,11 @@ const AUDIT_USAGE = `loep audit <stap> [options]
                                          end of a run, then run evaluate, render and seal again. Without a value: say it
   mail wait|links|register|cleanup|status --run <run>   The fixed flow around a mailbox; loep audit mail --help
   secrets --run <run>                    What a run knows about its secrets, per source, and what happened around them: never a value
-  seal --run <run>                       Record the hash of every file in the run; what is signed afterwards is this seal
+  seal --run <run>                       Record the hash of every file in the run; what is signed afterwards is this seal.
+                                         A run that changed after its seal is refused, so a new seal approves nothing in silence
+  seal --run <run> --again "<wat er is aangeraakt en waarom>" [--name <naam>] [--role <functie>] [--recorded-via terminal|gesprek]
+                                         Seal a run that changed after its seal, on purpose: what changed, who approved it,
+                                         and when, stays in evidence-index.json, and verify names it
   seal --run <run> --open                Open the seal on purpose, to measure in the run itself again (tasks --again): the seal
                                          and a signature lapse; seal again afterwards, and read and sign again
   verify --run <run>                     Recompute every hash in the run, also when the run is packed
@@ -538,7 +542,10 @@ async function main(): Promise<void> {
   const recordedVia = parseRecordedVia(values["recorded-via"]);
   const recording = { recordedVia: values["recorded-via"], confirmation: values.confirmation, summary: values.summary };
   if (recordedVia === "gesprek" && (command === "sign" || command === "inventory")) throw new Error(`${command === "sign" ? "tekenen" : "de verklaring dat er verstuurd mag worden"} legt de assistent nooit vast, ook niet na een bevestiging in het gesprek. ${HUMAN_AT_TERMINAL_NL}`);
-  if ((recordedVia !== undefined || values.confirmation !== undefined || values.summary !== undefined) && command !== "answer" && command !== "decide" && command !== "writes") throw new Error("--recorded-via, --confirmation en --summary horen bij answer en decide");
+  // A re-seal records who approved the change, so `seal --again` may say how that approval came about.
+  // The confirmation and summary of a conversation belong to an answer and a decision alone.
+  const recordingAllowed = command === "answer" || command === "decide" || command === "writes" || (command === "seal" && values.confirmation === undefined && values.summary === undefined);
+  if ((recordedVia !== undefined || values.confirmation !== undefined || values.summary !== undefined) && !recordingAllowed) throw new Error("--recorded-via, --confirmation en --summary horen bij answer en decide");
   if (command !== "inventory" && values.mailbox !== undefined) throw new Error("--mailbox hoort bij inventory: daar wordt voor de hele run vastgelegd welke mailbox er is");
   if (values["mail-link-origin"] !== undefined && (command !== "inventory" || values.mailbox === undefined)) throw new Error("--mail-link-origin hoort bij inventory, samen met --mailbox: daar wordt voor de hele run vastgelegd via welke partij links mogen lopen");
   if (command !== "inventory" && values["navigation-delay"] !== undefined) throw new Error("--navigation-delay hoort bij inventory: daar wordt voor de hele run vastgelegd hoeveel tijd er tussen twee navigaties naar de site zit");
@@ -557,6 +564,32 @@ async function main(): Promise<void> {
   // `gaps` and `feedback` read the verdicts and the evaluation of finished runs and nothing else of them: they need no permission to write and no login.
   // A recheck only reads the run and writes in a folder of its own; its session runs in that folder, not here.
   const readsOnly = command === "gaps" || command === "feedback" || command === "contribute" || command === "handout" || command === "recheck" || command === "check-recheck";
+  // A sealed run is final. A step that measures in it or records a step in its manifest refuses
+  // before it starts: no browser, no agent, nothing written. These refuse on any run with a seal,
+  // also one that no longer matches: measuring again means opening the seal on purpose. What is
+  // derived from the sealed evidence (render, statement, decide, sign, recheck) and what only
+  // reads may go on. One list, so every step refuses the same way and a second regie cannot get
+  // past it. `answer` and `purpose` are not here: a person's answer, and the choice of purpose at
+  // the end of a run, arrive after the seal on purpose. They break it, and the seal that follows
+  // says what changed (`seal --again`), so nothing is approved in silence.
+  const writesRunEvidence = new Set(["watch-session", "login", "sample", "explore", "check-site", "gate", "sweep", "collect", "contrast", "states", "documents", "tasks", "skip", "unskip", "writes", "merge", "weigh", "waves", "check-gate", "check-merge", "check-walk", "check-verdict", "check-weigh"]);
+  // `evaluate` finishes a run after an answer or a changed purpose, and `summarize` rewrites the
+  // summary that the answer made stale. `check-summary` belongs with it: that summary has to pass
+  // the check before it counts, and the check writes its stamp under the seal. They may go on once
+  // the run already differs from its seal, and no earlier: while the seal still covers the run,
+  // they would add evidence under it. The seal that follows those steps names what changed.
+  const finishesChangedRun = new Set(["evaluate", "summarize", "check-summary"]);
+  const mailWrites = command === "mail" && target !== "status" && target !== "links";
+  const quickTarget = command === "quick" ? (target !== undefined ? values.out : values.run) : undefined;
+  const runToGuard = command === "inventory" ? values.out : command === "quick" ? quickTarget : writesRunEvidence.has(command) || finishesChangedRun.has(command) || mailWrites ? values.run : undefined;
+  if (runToGuard !== undefined) {
+    const { sealedRunNl, underSeal } = await import("./lib/seal.ts");
+    if (underSeal(join(runToGuard, "manifest.json")) !== null) {
+      const strictlyGuarded = writesRunEvidence.has(command) || mailWrites || command === "inventory" || command === "quick";
+      const { sealCovers } = await import("./commands/verify.ts");
+      if (strictlyGuarded || (await sealCovers(runToGuard))) throw new Error(sealedRunNl(runToGuard, command));
+    }
+  }
   if (command !== "inventory" && !readsOnly && values.run) {
     const permission = writesForRun(values.run);
     if (permission) setRunWrites(writeAccess(values.run, permission, command));
@@ -945,7 +978,7 @@ async function main(): Promise<void> {
       const { NOT_SENT } = await import("./lib/verdict.ts");
       if (result.written === null && result.points.some((point) => point.kindNl === NOT_SENT && point.answered === null)) process.stdout.write(`Een punt [${NOT_SENT}] heeft geen persoon nodig: een nieuw onderzoek met een testomgeving, verklaard bij inventory (--test-environment <origin> --declared-by "<naam>, <functie>"), meet het met een instrument. Die origin mag die van alleen het ingesloten venster zijn. ${LOCAL_TEST_ENVIRONMENT_NL} Legt een persoon het toch vast, dan zegt --did wat er is verstuurd en waar.\n`);
       if (result.written === null) process.stdout.write(`${result.left} van de ${result.points.length} open punten zonder antwoord. Een antwoord vastleggen: --point <nummer> --did "<wat is gedaan of besloten>" --outcome passed|failed|inapplicable --name "<naam>" --role "<functie>". Let op: ${ANSWER_PRIVACY_NL}.\n`);
-      else process.stdout.write(`antwoord vastgelegd in ${result.written}; nog ${result.left} open ${result.left === 1 ? "punt" : "punten"} bij dit criterium. Draai evaluate, render en seal opnieuw: dan telt het antwoord mee. Let op: ${ANSWER_PRIVACY_NL}.\n`);
+      else process.stdout.write(`antwoord vastgelegd in ${result.written}; nog ${result.left} open ${result.left === 1 ? "punt" : "punten"} bij dit criterium. Draai evaluate en render opnieuw, en daarna seal: was de run al verzegeld, dan met --again "<wat er is aangeraakt en waarom>", zodat het zegel zegt wat er na het eerste zegel bij kwam. Let op: ${ANSWER_PRIVACY_NL}.\n`);
       return;
     }
     case "merge": {
@@ -1158,12 +1191,13 @@ async function main(): Promise<void> {
       if (!values.run) throw new Error("purpose needs --run <run>");
       const { parsePurpose, PURPOSE_NL, purposeForRun, recordPurpose } = await import("./lib/purpose.ts");
       if (target !== undefined) await recordPurpose(values.run, parsePurpose(target));
-      process.stdout.write(`doel van het onderzoek: ${PURPOSE_NL[purposeForRun(values.run)]}${target !== undefined ? "\nhet rapport zegt het pas na evaluate, render en seal" : ""}\n`);
+      process.stdout.write(`doel van het onderzoek: ${PURPOSE_NL[purposeForRun(values.run)]}${target !== undefined ? "\nhet rapport zegt het pas na evaluate, render en seal; was de run al verzegeld, dan seal --again met een aantekening over het doel" : ""}\n`);
       return;
     }
     case "seal": {
       if (!values.run) throw new Error("seal needs --run <run>");
-      const { openSeal, seal } = await import("./commands/verify.ts");
+      if (values.open && values.again !== undefined) throw new Error("--again hoort bij een nieuw zegel; --open opent het zegel en heeft geen aantekening nodig. Kies een van beide");
+      const { approvedByNl, openSeal, seal } = await import("./commands/verify.ts");
       if (values.open) {
         const opened = await openSeal(values.run);
         process.stdout.write(`zegel ${opened.sha256.slice(0, 12)} geopend: de run is niet meer verzegeld, en sessies en opdrachten mogen weer in de run schrijven\n`);
@@ -1171,8 +1205,14 @@ async function main(): Promise<void> {
         process.stdout.write(`verzegel opnieuw als het meten klaar is: evaluate, render en seal --run ${values.run}${opened.signatureVoided ? ". Laat daarna opnieuw lezen en tekenen" : ""}\n`);
         return;
       }
-      const sealed = await seal(values.run);
+      // Who approved a change is said with the note; without a note there is no approval to record.
+      if (values.again === undefined && (values.name !== undefined || values.role !== undefined || values["recorded-via"] !== undefined)) {
+        throw new Error("--name, --role en --recorded-via horen bij --again: ze zeggen wie de wijziging na het zegel goedkeurde. Verzegel zonder --again, of zeg met --again wat er is aangeraakt en waarom");
+      }
+      const approvedBy = { ...(values.name !== undefined ? { name: values.name } : {}), ...(values.role !== undefined ? { role: values.role } : {}), ...(recordedVia !== undefined ? { via: recordedVia } : {}) };
+      const sealed = await seal(values.run, { ...(values.again !== undefined ? { again: values.again } : {}), ...(Object.keys(approvedBy).length > 0 ? { approvedBy } : {}) });
       process.stdout.write(`verzegeld: ${sealed.sha256.slice(0, 12)} (${sealed.files} bestanden)\n`);
+      if (sealed.resealed) process.stdout.write(`opnieuw verzegeld na een wijziging, ${approvedByNl(sealed.resealed.by)}: ${sealed.resealed.note}; wat verschilde van zegel ${sealed.resealed.from.slice(0, 12)} staat in evidence-index.json en verify noemt het\n`);
       if (sealed.signatureVoided) process.stdout.write("de handtekening hoorde bij het vorige zegel en is vervallen: lees het rapport en teken opnieuw\n");
       return;
     }

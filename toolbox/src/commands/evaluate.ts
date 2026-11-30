@@ -27,6 +27,7 @@ import { LOCAL_TEST_ENVIRONMENT_NL, WRITES_BLOCKED_NL, writesAllowedNl } from ".
 import { blockadesNl } from "../session/blockade.ts";
 import { METHODS } from "../instruments/methods/registry.ts";
 import type { Gate } from "./gate.ts";
+import { refuseWhileSealed } from "./verify.ts";
 import { readEvaluation, signatureIsCurrent, writeEvaluation } from "./sign.ts";
 import { mergeInto } from "./merge.ts";
 import { summaryInto, summaryLineNl } from "./summarize.ts";
@@ -364,6 +365,9 @@ export async function evaluate(options: EvaluateOptions): Promise<Evaluation> {
     // Only a signed evaluation is named in the report: nobody can look up a concept.
     if (signatureIsCurrent(earlier)) evaluation.followsUp = { evaluatedAt: earlier.evaluatedAt, sha256: evaluationHash(earlier), signedAt: earlier.signature!.signedAt };
   }
+  // The guard at the start of the command saw an unsealed run; the seal may have appeared since. Checked here, before
+  // mergeInto writes the first file into the run, so the race cannot leave half a change behind the seal.
+  await refuseWhileSealed(options.run, "evaluation.json");
   // Findings about the same place become one defect; the findings themselves stay as they are.
   const merged = await mergeInto(options.run, evaluation, earlier);
   process.stderr.write(`${merged.defects} gebreken uit ${merged.findings} bevindingen\n`);

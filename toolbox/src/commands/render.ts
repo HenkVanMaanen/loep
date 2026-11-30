@@ -1,7 +1,8 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { writeFileAtomic } from "../lib/canonical.ts";
+import { sha256File, writeFileAtomic, writeJson } from "../lib/canonical.ts";
+import { evaluationHash } from "../lib/evaluation.ts";
 import { writeCutouts } from "../lib/cutout.ts";
 import { loadDecisions } from "../lib/decisions.ts";
 import { readerNotesNl } from "../lib/gender.ts";
@@ -11,6 +12,8 @@ import { deriveReport, renderMarkdown, REPORT_TEXT } from "../lib/report-markdow
 import { makePdf } from "../lib/typst.ts";
 import { loadRechecks } from "./recheck.ts";
 import { readEvaluation, signatureIsCurrent } from "./sign.ts";
+import { REPORT_FILES, REPORT_MANIFEST, type ReportManifest } from "../lib/report-files.ts";
+import { REPORT_DIR } from "../lib/seal.ts";
 import { SIGNED_DIR } from "./verify.ts";
 
 export interface RenderResult {
@@ -42,17 +45,19 @@ export const CUTOUT_DIR = "uitsneden";
  * The PDF is made twice: in full, and without appendix A for a reader who wants the work
  * list and the results. Both carry the mark of the same evaluation.
  *
- * The concept goes to `report/` and is sealed with the rest of the run: it is what the signer
- * reads. Once the run is signed, the report that names the signer goes to `signed/`, outside
- * the seal, so that making it changes nothing that was signed. That report also has the chapter
- * with what the organisation decided per defect (`decide`): the decisions stand outside the seal
- * too, so `render` can make it again after every decision without touching the evaluation.
+ * The concept goes to `report/` and is what the signer reads. It is a derivative of
+ * `evaluation.json`, so it stands outside the seal, like the statement and the decisions:
+ * making it again changes nothing that was evaluated, and `render` may run on a sealed run.
+ * Once the run is signed, the report that names the signer goes to `signed/`, outside the seal
+ * as well, so that making it changes nothing that was signed. That report also has the chapter
+ * with what the organisation decided per defect (`decide`), so `render` can make it again after
+ * every decision without touching the evaluation.
  */
 export async function render(runDir: string): Promise<RenderResult> {
   const source = resolve(runDir, "evaluation.json");
   const evaluation = await readEvaluation(source);
   const signed = signatureIsCurrent(evaluation);
-  const dir = join(runDir, signed ? SIGNED_DIR : "report");
+  const dir = join(runDir, signed ? SIGNED_DIR : REPORT_DIR);
   const decisions = signed ? { ...(await loadDecisions(runDir, evaluation.defects)), rechecks: loadRechecks(runDir) } : { decisions: [], sha256: null };
   const markdown = join(dir, "rapport.md");
   // The pieces are made anew every time, from the pictures the evaluation names.
@@ -78,9 +83,24 @@ export async function render(runDir: string): Promise<RenderResult> {
     date: evaluation.evaluatedAt,
   };
   const full = await makePdf({ ...request, output: join(dir, "rapport.pdf"), title });
+  // The concept report records which evaluation it came from and the hash of each file this call wrote, so
+  // `sign` can refuse a report that was changed or replaced after the render. What was not written here is
+  // not recorded: when Typst is unavailable an earlier PDF stays on disk, and it is not what the person read
+  // for this evaluation. `sign` sees it as a stray file and refuses rather than sign it.
+  const recordReport = async (produced: readonly string[]): Promise<void> => {
+    if (signed) return;
+    const files = Object.fromEntries(await Promise.all(produced.map(async (name) => [name, await sha256File(join(runDir, name))] as const)));
+    const manifest: ReportManifest = { evaluationSha256: evaluationHash(evaluation), renderedAt: new Date().toISOString(), files };
+    await writeJson(join(runDir, REPORT_MANIFEST), manifest);
+  };
+  const markdownAndHtml = [REPORT_FILES[0], REPORT_FILES[1]];
   // Without Typst there is one message about that, not two.
-  if (full.pdf === null) return { markdown, html, pdf: null, shortPdf: null, pdfChecks: full.pdfChecks, pdfWarnings: [], cutoutNotes: cutouts.problems, readerNotes };
+  if (full.pdf === null) {
+    await recordReport(markdownAndHtml);
+    return { markdown, html, pdf: null, shortPdf: null, pdfChecks: full.pdfChecks, pdfWarnings: [], cutoutNotes: cutouts.problems, readerNotes };
+  }
   const short = await makePdf({ ...request, inputs: { ...request.inputs, part: "short" }, output: join(dir, "rapport-kort.pdf"), title: `${title}, ${REPORT_TEXT.shortVersion}` });
+  await recordReport([...markdownAndHtml, REPORT_FILES[2], ...(short.pdf !== null ? [REPORT_FILES[3]] : [])]);
   return {
     markdown,
     html,
