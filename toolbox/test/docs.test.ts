@@ -8,7 +8,7 @@ import { EXPLORE_MAX_COMMANDS, EXPLORE_MAX_MINUTES } from "../src/commands/explo
 import { AUDIT_COMMANDS, HARNESS_COMMANDS, callName, cliCall, DEV_COMMANDS, NAMESPACES, STANDALONE_COMMANDS } from "../src/lib/commands.ts";
 import { MAX_RESWEEPS, MAX_RETURNS_TO_EXPLORER, SHEETS_PER_TASK } from "../src/commands/gate.ts";
 import { genderedLines } from "../src/lib/gender.ts";
-import { briefPending, BUDGETS, INSTRUMENT_FLOW, loadInstrumentIndex, PHASES, pointsToFinish, recordAttempts, skip, skipKindOf, skipped, skippedForOutage, TASK_FILES, unskip } from "../src/commands/instrument-tasks.ts";
+import { briefPending, BUDGETS, FREE_STALLED_SESSIONS, INSTRUMENT_FLOW, loadInstrumentIndex, PHASES, pointsToFinish, recordAttempts, skip, skipKindOf, skipped, skippedForOutage, TASK_FILES, unskip } from "../src/commands/instrument-tasks.ts";
 import { CEILINGS, EXTENSION, MEASURED_USE, REFERENCE_SITE_SIZE, WALK_STATES } from "../src/lib/budget.ts";
 import { FINISH_FACTOR, LOOK_COMMANDS, MEASURE_COMMANDS, NOT_SENT, openPoint, SESSION_COMMANDS } from "../src/lib/verdict.ts";
 import { voiceoverWarningNl } from "../src/lib/voiceover.ts";
@@ -301,6 +301,9 @@ test("the architecture names every directory of the code and every step of the c
   assert.equal(SHEETS_PER_TASK, 8, "docs/architectuur.md zegt: hooguit acht bladen per opdracht");
   assert.equal(MAX_RETURNS_TO_EXPLORER, 2, "docs/architectuur.md zegt: dat mag twee keer");
   assert.equal(MAX_RESWEEPS, 2, "docs/methode.md, docs/architectuur.md en de skill zeggen: na de verkenning hooguit twee keer opnieuw vegen");
+  // The method names the session from which a stalled one counts: the code may not move it without the text (#751, review).
+  const ordinal = ["eerste", "tweede", "derde", "vierde", "vijfde"][FREE_STALLED_SESSIONS] ?? String(FREE_STALLED_SESSIONS + 1);
+  assert.ok(method.includes(`vanaf de ${ordinal} zo'n sessie als poging`), `docs/methode.md zegt niet dat vanaf de ${ordinal} zo'n sessie als poging telt, terwijl FREE_STALLED_SESSIONS ${FREE_STALLED_SESSIONS} is`);
 });
 
 test("the list of look and measure commands in procedures/README.md is the list of the code", () => {
@@ -340,6 +343,8 @@ interface WorkflowState {
   sendingLow?: string;
   /** What pending says when the virtual Mac is set up but VoiceOver does not read. */
   voiceover?: string;
+  /** Per task (`judges:1.4.3`) the sessions that did work and stopped without a result and now count as an attempt (#751). */
+  stalled?: Record<string, number>;
 }
 
 /** The part of a run the workflow writes through the toolbox: the attempts it records with `tasks --attempted`, and what it skips. It outlives one run of the workflow. */
@@ -395,8 +400,16 @@ async function runWorkflow(atOnce: number | undefined, states: WorkflowState[], 
         toolbox.skips.push(match[2] ? `walks:${match[2]}` : `${match[4] === "final" ? "verifiers" : match[4] === "finish" ? "finishers" : "judges"}:${match[3]}`);
       }
       for (const key of /audit tasks --run RUN --attempted (\S+)/.exec(prompt)?.[1]?.split(",") ?? []) toolbox.attempts[key] = (toolbox.attempts[key] ?? 0) + 1;
+      // A stand that only records attempts, after a round that paused, reads no state: the next round's stand does.
+      if (!prompt.includes("audit pending --run RUN --brief")) {
+        assert.match(prompt, /audit tasks --run RUN --attempted \S+/, "een stand buiten de ronde legt alleen pogingen vast");
+        return "ok";
+      }
       const state = states[round++] ?? { phase: "done" };
-      const open = (phase: WorkflowPhase) => (state[phase] ?? []).filter((id) => !toolbox.skips.includes(`${phase}:${id}`)).map((id) => ({ id, attempts: toolbox.attempts[`${phase}:${id}`] ?? 0 }));
+      const open = (phase: WorkflowPhase) =>
+        (state[phase] ?? [])
+          .filter((id) => !toolbox.skips.includes(`${phase}:${id}`))
+          .map((id) => ({ id, attempts: toolbox.attempts[`${phase}:${id}`] ?? 0, ...(state.stalled?.[`${phase}:${id}`] ? { stalled: state.stalled[`${phase}:${id}`] } : {}) }));
       return { phase: state.phase, walks: open("walks"), judges: open("judges"), verifiers: open("verifiers"), finishers: open("finishers"), ...(state.siteOutage ? { siteOutage: state.siteOutage } : {}), ...(state.sitePause ? { sitePause: state.sitePause } : {}), ...(state.again ? { again: state.again } : {}), ...(state.sendingLow ? { sendingLow: state.sendingLow } : {}), ...(state.voiceover ? { voiceover: state.voiceover } : {}) };
     }
     const task = /Lees het bestand (\S+)/.exec(prompt)![1]!;
@@ -490,6 +503,21 @@ test("the workflow tries a task twice and then has it skipped, as before the poo
   assert.ok(!flow.stands[2]!.includes(" skip "), "the round that finds it open for the third time does not skip yet");
   assert.match(flow.stands[3]!, /1\. node CLI audit skip --run RUN --page-type zoek --kind "geen geldig resultaat" --reason /, "the next round begins with the skip");
   assert.equal(flow.result.last, "done");
+});
+
+test("a task whose sessions did work and stopped without a result is skipped like one that came back twice (#751)", async () => {
+  // The toolbox counts the sessions that did work and stopped without a result from the third on; two attempts skip the task.
+  const flow = await runWorkflow(2, [{ phase: "judges", judges: ["1.4.3"], stalled: { "judges:1.4.3": 2 } }, { phase: "done" }]);
+  assert.equal(flow.started(taskOf("judges", "1.4.3")), 0, "no agent starts for a task that is given up on");
+  assert.deepEqual(flow.result.skipped, ["judges:1.4.3"]);
+  assert.match(flow.stands[1]!, /1\. node CLI audit skip --run RUN --criterion 1\.4\.3 --kind "geen geldig resultaat" --reason "de agent leverde na 2 pogingen geen geldig resultaat; daarin tellen 2 sessies mee die werk deden maar zonder oordeel stopten"\n/);
+  assert.equal(flow.result.last, "done");
+  // One counted session is not enough, and the count adds to the attempts that came back.
+  const one = await runWorkflow(2, [{ phase: "judges", judges: ["1.4.3"], stalled: { "judges:1.4.3": 1 } }, { phase: "done" }]);
+  assert.equal(one.started(taskOf("judges", "1.4.3")), 1, "one attempt left is one attempt left");
+  const both = await runWorkflow(1, [{ phase: "judges", judges: ["1.4.3"], stalled: { "judges:1.4.3": 1 } }, { phase: "judges", judges: ["1.4.3"], stalled: { "judges:1.4.3": 1 } }, { phase: "done" }]);
+  assert.equal(both.started(taskOf("judges", "1.4.3")), 1, "one agent that came back and one session that stopped fill the two attempts");
+  assert.deepEqual(both.result.skipped, ["judges:1.4.3"]);
 });
 
 test("a limit or a failure of the model pauses the workflow: it skips nothing and counts no attempt", async () => {
@@ -587,8 +615,10 @@ test("an outage of the site pauses the workflow like one of the model: no agent 
   const halfway = await runWorkflow(1, [{ phase: "judges", judges }, { phase: "judges", judges }], undefined, undefined, { trouble: (what) => (what === taskOf("judges", "1.1.1") ? "site" : undefined) });
   assert.deepEqual(halfway.events.filter((event) => event.what === "start").map((event) => event.task), [taskOf("judges", "1.1.0"), taskOf("judges", "1.1.1")]);
   assert.match(halfway.result.paused!, /^storing van de site, run gepauzeerd; .* \(1 van 6 agents van ronde 1 stopten door een storing van de site\)$/);
-  assert.equal(halfway.stands.length, 1, "no new round after the pause");
-  assert.deepEqual(halfway.toolbox.attempts, {});
+  // The agent that came back before the pause keeps its attempt: after the pause the toolbox would take it for a session that stopped without a result (#751).
+  assert.equal(halfway.stands.length, 2, "no new round after the pause, only the stand that records the attempts");
+  assert.match(halfway.stands[1]!, /audit tasks --run RUN --attempted judges:1\.1\.0/);
+  assert.deepEqual(halfway.toolbox.attempts, { "judges:1.1.0": 1 });
   // Every agent of a round heard it: that is the site, not the model.
   const all = await runWorkflow(2, [{ phase: "walks", walks: ["zoek", "start"] }], undefined, undefined, { trouble: (what) => (what === "stand" ? undefined : "site") });
   assert.match(all.result.paused!, /^storing van de site, run gepauzeerd/);
