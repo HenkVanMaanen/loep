@@ -63,6 +63,16 @@ export interface SiteState {
   handouts: string[];
   /** What a person did through loep (answer, sign, decide, statement) since the regie stopped, for the next resume. */
   humanNl: string | null;
+  /**
+   * The lowest free space of this episode: what a run saw while the disk was below the floor, until a look
+   * found it above the floor again. A look that finds more room than that does not overwrite it. Null when
+   * there is no warning. This is the warning for the person that `loep status` shows (#783). The floor of
+   * that moment is kept with it, because a run can have been started with another `LOEP_MIN_FREE_GB` than
+   * the one that reads the state now.
+   */
+  lowSpaceGb: number | null;
+  /** The floor the run was under when it saw that free space; null when there is no warning. */
+  lowSpaceFloorGb: number | null;
 }
 
 export interface State {
@@ -70,7 +80,7 @@ export interface State {
 }
 
 export function emptySite(slug: string): SiteState {
-  return { slug, phase: "nieuw", run: null, startedAt: null, updatedAt: new Date().toISOString(), step: null, question: null, version: null, pid: null, regiePid: null, regieSince: null, continues: 0, handouts: [], humanNl: null };
+  return { slug, phase: "nieuw", run: null, startedAt: null, updatedAt: new Date().toISOString(), step: null, question: null, version: null, pid: null, regiePid: null, regieSince: null, continues: 0, handouts: [], humanNl: null, lowSpaceGb: null, lowSpaceFloorGb: null };
 }
 
 export function readState(path: string): State {
