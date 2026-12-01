@@ -1,14 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import type { Site } from "./backlog.ts";
-import { chooseBackend, regieArgs, regieEnvOf } from "./backend.ts";
+import { siteChoice, type Site } from "./backlog.ts";
+import { choiceNl, notReadyNl, regieArgs, regieEnvOf, sameChoice, type Choice } from "./backend.ts";
+import { probeProblemNl } from "./probe.ts";
 import { freeFloorGb, freeGb } from "./doctor.ts";
 import { isPacked } from "../lib/pack.ts";
 import { cliArgs, homeDir, reportsDir, runDirFor, siteDir, stateDir, statePath, toolboxCli } from "./paths.ts";
 import { continueNl, regiePrompt } from "./regie.ts";
 import { isSealed, readQuestion, runSnapshot, startRegie } from "./run.ts";
-import { readState, regieRuns, siteState, updateSite, type SiteState } from "./state.ts";
+import { changeSite, readStateOrThrow, regieRuns, siteState, updateSite, type SiteState } from "./state.ts";
+import { groupRuns, letSignalsIn } from "./process.ts";
 import { checkoutVersion, sameVersion, versionNl } from "./version.ts";
 
 /*
@@ -25,8 +27,10 @@ export const MAX_CONTINUES = 20;
 
 export interface SiteRunOptions {
   site: Site;
-  /** What a person did since the last stop; null on a first start. */
-  resumeNl?: string | null | undefined;
+  /** What the regie hears about what a person did, from the state as it is when the site starts; null on a first start. */
+  resumeNl?: string | ((now: SiteState) => string) | null | undefined;
+  /** The outcome of the regie could not be written down; it is in what `runSite` returns. */
+  onUnsaved?: ((problem: string) => void) | undefined;
   /**
    * Leave the run that is there and start another one next to it. A run belongs to one checkout, so a
    * site that began in another version can only go on in that version; what is left is a new run.
@@ -38,7 +42,22 @@ export interface SiteRunOptions {
    */
   byPerson?: boolean | undefined;
   onStep?: ((step: string) => void) | undefined;
+  /** The site is about to start, on this choice. */
+  onBegin?: ((choice: Choice) => void) | undefined;
+  /** Somebody stopped loep: nothing starts any more, and a regie that ends gets no next turn. */
+  signal?: AbortSignal | undefined;
+  /** Why a choice does not answer, or null when it does. Left out, the model is asked; nothing starts without an answer. */
+  probe?: ((choice: Choice) => Promise<string | null>) | undefined;
 }
+
+/** How long a stopped agent may take to end before loep lets go of it. */
+const STOP_MS = 10_000;
+
+/** The site did not start, and nothing in its run or in the state changed. */
+export class NotStartedError extends Error {}
+
+/** Somebody stopped loep before the site started. */
+export class StoppedError extends NotStartedError {}
 
 export const transcriptPath = (site: { slug: string }): string => join(siteDir(site.slug), "transcript.jsonl");
 /**
@@ -162,22 +181,49 @@ function archiveQuestion(dir: string): void {
   renameSync(path, join(dir, `vraag-${new Date().toISOString().replace(/[:.]/g, "-")}.md`));
 }
 
+/** What goes wrong here goes wrong before the first write. */
+function orNotStarted<T>(body: () => T): T {
+  try {
+    return body();
+  } catch (error) {
+    throw new NotStartedError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** The first write of a start. When it cannot be made, nothing started. */
+const changeSiteOrNot = (slug: string, decide: (now: SiteState) => Partial<SiteState>): SiteState => orNotStarted(() => changeSite(statePath(), slug, decide));
+
+/**
+ * Run one site, under its lock. Everything that can refuse comes first, then the question to the model, and
+ * only then the first write. A refusal so leaves the run, its question and the state as they were, and no
+ * run starts, fresh or resumed, on a model that did not answer (#787).
+ */
 export async function runSite(options: SiteRunOptions): Promise<SiteState> {
   const { site } = options;
+  // A function, because the answer changes while this waits for the model or for the regie.
+  const stopped = (): boolean => options.signal?.aborted === true;
   // A run of hours writes gigabytes; a disk that fills up costs the run and the reports.
   const problem = spaceProblemNl(freeGb(homeDir()));
-  if (problem !== null) throw new Error(problem);
+  if (problem !== null) throw new NotStartedError(problem);
   const dir = siteDir(site.slug);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  // The transcript holds everything the regie saw, also what a command printed; nobody else on the machine reads it.
-  chmodSync(stateDir(), 0o700);
-  const recorded = siteState(readState(statePath()), site.slug);
+  const recorded = siteState(orNotStarted(() => readStateOrThrow(statePath())), site.slug);
   // A loep that was killed with a signal it cannot catch leaves its regie running. A second start would
   // put a second regie in the same run, and both would write the same evidence.
   if (regieRuns(recorded)) {
-    throw new Error(
-      `de regie van ${site.slug} loopt nog (proces ${String(recorded.regiePid)}), ook al is loep zelf weg. Wacht tot die stopt, of stop hem met: kill ${String(recorded.regiePid)}. Daarna gaat loep run --only ${site.slug} verder in dezelfde run`,
+    throw new NotStartedError(
+      `de regie van ${site.slug} loopt nog (proces ${String(recorded.regiePid)}), ook al is loep zelf weg. Wacht tot die stopt, of stop die met: loep stop ${site.slug}. Daarna gaat loep run --only ${site.slug} verder in dezelfde run`,
     );
+  }
+  // loep did not get to write down how the last regie ended: it was killed, or the state was broken. A
+  // question that regie left was never shown, so it is now, and nothing starts over it.
+  const unsettled = options.newRun !== true && recorded.phase === "loopt" && recorded.run !== null && existsSync(recorded.run);
+  const left = unsettled ? readQuestion(dir) : null;
+  if (left !== null) return orNotStarted(() => updateSite(statePath(), site.slug, { phase: "vraagt", question: left, toldNl: null, pid: null, regiePid: null, regieSince: null }));
+  // The same for a run that was finished. Not when a person said something: a decision or a signature leaves
+  // the seal as it is, and the regie that had to work it into the report may not have done so.
+  if (unsettled && options.byPerson !== true && recorded.toldNl === null && recorded.humanNl === null && !isPacked(recorded.run!) && isSealed(recorded.run!)) {
+    const handouts = handOut(site.slug, recorded.run!);
+    return orNotStarted(() => updateSite(statePath(), site.slug, { phase: "klaar", question: null, handouts, pid: null, regiePid: null, regieSince: null }));
   }
   // A run that is gone from disk is no run to go on with: what is left is a new one, in this version.
   const fresh = options.newRun === true || recorded.run === null || !existsSync(recorded.run);
@@ -186,34 +232,109 @@ export async function runSite(options: SiteRunOptions): Promise<SiteState> {
   // a second version on top would mix evidence that belongs to different code.
   const version = checkoutVersion();
   if (known.version !== null && !sameVersion(known.version, version)) {
-    throw new Error(`${site.slug} is begonnen in ${versionNl(known.version)} en deze checkout is ${versionNl(version)}; maak de run af in de versie waarin hij begon, of begin een nieuwe run: loep run --only ${site.slug} --new`);
+    throw new NotStartedError(`${site.slug} is begonnen in ${versionNl(known.version)} en deze checkout is ${versionNl(version)}; maak de run af in de versie waarin hij begon, of begin een nieuwe run: loep run --only ${site.slug} --new`);
   }
   const run = fresh ? freeRunDir(site.slug) : known.run!;
   // A packed run holds the same evidence, but in one file: a regie cannot read or add to it. A run
   // that is done is never resumed without unpacking first, and a new run simply goes next to it.
   if (!fresh && isPacked(run)) {
-    throw new Error(`de run van ${site.slug} is ingepakt: ${run}. Pak hem eerst uit met: loep audit unpack --run ${run}. Een nieuwe run ernaast begint met: loep run --only ${site.slug} --new`);
+    throw new NotStartedError(`de run van ${site.slug} is ingepakt: ${run}. Pak hem eerst uit met: loep audit unpack --run ${run}. Een nieuwe run ernaast begint met: loep run --only ${site.slug} --new`);
   }
-  mkdirSync(run, { recursive: true });
-  archiveQuestion(dir);
+  const choice = orNotStarted(() => siteChoice(site));
+  const begun = known.choice ?? null;
+  if (!fresh && begun === null) {
+    throw new NotStartedError(`loep weet niet waarop de run van ${site.slug} is begonnen, en kan dus niet op hetzelfde verdergaan. Begin een nieuwe run: loep run --only ${site.slug} --new`);
+  }
+  if (begun !== null && !sameChoice(begun, choice)) {
+    throw new NotStartedError(
+      `${site.slug} is begonnen op ${choiceNl(begun)} en de backlog zegt nu ${choiceNl(choice)}. Zet de regels van de run terug om verder te gaan (agent: ${begun.agent}, model: ${begun.model}, command: ${begun.command ?? "geen"}), of begin een nieuwe run: loep run --only ${site.slug} --new`,
+    );
+  }
+  const notReady = notReadyNl(choice);
+  if (notReady !== null) throw new NotStartedError(`${site.slug} start niet: ${notReady}. loep kiest geen andere agent`);
+  const silent = await (options.probe ?? ((asked: Choice) => probeProblemNl(asked, { signal: options.signal })))(choice);
+  if (stopped()) throw new StoppedError(`${site.slug} is niet gestart: loep is gestopt`);
+  if (silent !== null) {
+    throw new NotStartedError(`${site.slug} start niet, want ${choiceNl(choice)} werkt niet: ${silent}. Los dit op en probeer het opnieuw, of kies voor een nieuwe run een ander model in de backlog. loep kiest zelf geen ander model`);
+  }
+  const startedAt = known.startedAt ?? new Date().toISOString();
+  let resumeNl: string | null = null;
+  let before = recorded;
+  // The question can take minutes, and other commands can change the site meanwhile. So what can refuse is
+  // looked at again, in one step with the first write: nothing can come in between.
+  changeSiteOrNot(site.slug, (now) => {
+    if (now.phase !== recorded.phase || now.run !== recorded.run || regieRuns(now)) {
+      throw new NotStartedError(`${site.slug} is niet gestart: de stand veranderde terwijl loep op het model wachtte. Kijk met: loep status ${site.slug}`);
+    }
+    if (!fresh && (!existsSync(run) || isPacked(run))) {
+      throw new NotStartedError(`${site.slug} is niet gestart: de run is ingepakt of verplaatst terwijl loep op het model wachtte: ${run}`);
+    }
+    // A run that is already there goes on from where it stands, also when nobody says what happened: a
+    // loep that was killed, or a regie that stopped with an error. Without this the regie would begin the
+    // skill at the first step, in a run that has one behind it. What a person did goes along in every case.
+    before = now;
+    const said = typeof options.resumeNl === "function" ? options.resumeNl(now) : (options.resumeNl ?? null);
+    // What the last regie was told and may not have done, unless it belongs to the run that is left behind.
+    const untold = fresh ? null : now.toldNl;
+    const newer = said ?? (fresh ? null : now.humanNl);
+    // The older text first, and marked as older: an old yes after a new no would read as permission.
+    const older = untold === null ? null : `Eerder gezegd, misschien al verwerkt: "${untold}".${newer === null ? "" : " Wat hierna staat is nieuwer en gaat voor."}`;
+    const join = (...parts: (string | null)[]): string | null => parts.filter((part) => part !== null).join(" ") || null;
+    resumeNl = join(said === null && !fresh ? continueNl(run) : null, older, newer);
+    const told = join(untold, newer);
+    return {
+      phase: "loopt",
+      run,
+      pid: process.pid,
+      startedAt,
+      step: null,
+      question: null,
+      version: known.version ?? version,
+      choice,
+      ...(fresh && now.run !== null ? { earlierChoices: { ...now.earlierChoices, [now.run]: now.choice ?? null } } : {}),
+      humanNl: null,
+      toldNl: told,
+      // The run passed the floor to start, so a warning of an earlier run says nothing about this one.
+      lowSpaceGb: null,
+      lowSpaceFloorGb: null,
+      ...(fresh ? { continues: 0, handouts: [] } : {}),
+    };
+  });
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // The transcript holds everything the regie saw, also what a command printed; nobody else on the machine reads it.
+    chmodSync(stateDir(), 0o700);
+    mkdirSync(run, { recursive: true });
+    archiveQuestion(dir);
+  } catch (error) {
+    // Back to what it was, with the question and what a person said. Otherwise the site would say "loopt" for
+    // as long as this loep works on the others, and the next regie would hear neither.
+    try {
+      // Under the lock of the site only a person's step can have come in between, so that is kept as well.
+      changeSite(statePath(), site.slug, (now) => ({ ...before, humanNl: [before.humanNl, now.humanNl].filter((part) => part !== null).join(" ") || null }));
+    } catch (second) {
+      options.onUnsaved?.(`de stand van ${site.slug} is niet teruggezet: ${second instanceof Error ? second.message : String(second)}`);
+    }
+    throw new NotStartedError(`${site.slug} is niet gestart: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  options.onBegin?.(choice);
 
   let step: string | null = null;
-  updateSite(statePath(), site.slug, {
-    phase: "loopt",
-    run,
-    pid: process.pid,
-    startedAt: known.startedAt ?? new Date().toISOString(),
-    step: null,
-    question: null,
-    version: known.version ?? version,
-    humanNl: null,
-    // The run passed the floor to start, so a warning of an earlier run says nothing about this one.
-    lowSpaceGb: null,
-    lowSpaceFloorGb: null,
-    ...(fresh ? { continues: 0, handouts: [] } : {}),
-  });
   // The log is appended to, never restarted: it is the history of the site, not of one start.
   const log = (message: string): void => appendFileSync(join(dir, "loep.log"), `${new Date().toISOString()} ${message}\n`, { mode: 0o600 });
+  // For the callbacks of a running regie. An error there would end loep and leave the regie behind, so a
+  // state that cannot be written is said in the log, and the run goes on.
+  const note = (patch: Partial<SiteState>): void => {
+    try {
+      updateSite(statePath(), site.slug, patch);
+    } catch (error) {
+      try {
+        log(`de stand is niet bij te werken: ${error instanceof Error ? error.message : String(error)}`);
+      } catch {
+        // The disk may be full, and then the log cannot be written either.
+      }
+    }
+  };
   // The floor stops a run that begins; a run in flight goes on, however little room is left, because stopping
   // throws hours away and the floor says nothing about what this run still has to write. But nobody runs `df`
   // at four in the morning, so loep says it: one line in the log, and `loep status` shows it (#783).
@@ -242,6 +363,22 @@ export async function runSite(options: SiteRunOptions): Promise<SiteState> {
   // A timer that is never cleared keeps the process alive, so every way out of this site stops it, and
   // unref'd it cannot keep a caller that missed one alive either.
   spaceTimer.unref();
+  // How the regie ended matters more than whether it can be written down: a question has to reach the person
+  // also when the state is broken. `left` above finds it again after the file is repaired.
+  const settle = (patch: Partial<SiteState>): SiteState => {
+    try {
+      return finish(updateSite(statePath(), site.slug, patch));
+    } catch (error) {
+      const problem = `hoe de regie van ${site.slug} eindigde is niet bewaard: ${error instanceof Error ? error.message : String(error)}`;
+      try {
+        log(problem);
+      } catch {
+        // The disk may be full; the caller still hears it.
+      }
+      options.onUnsaved?.(problem);
+      return finish({ ...siteState({ sites: {} }, site.slug), run, startedAt, version: known.version ?? version, choice, ...patch });
+    }
+  };
   const finish = (state: SiteState): SiteState => {
     // One last look, so a warning that the disk recovered in the meantime does not outlive the run. It
     // words itself as the end of the run, because that is what it is.
@@ -250,33 +387,21 @@ export async function runSite(options: SiteRunOptions): Promise<SiteState> {
     return state;
   };
   try {
-    // Which agent runs this site: LOEP_REGIE, or the first that is installed. It is said in the log, so a
-    // run of hours can be read back without guessing what answered.
-    let backend: ReturnType<typeof chooseBackend>;
-    try {
-      backend = chooseBackend();
-    } catch (error) {
-      log(`geen agent: ${error instanceof Error ? error.message : String(error)}`);
-      return finish(updateSite(statePath(), site.slug, { phase: "fout", pid: null, regiePid: null, regieSince: null, step: "start" }));
-    }
-    log(`regie: ${backend.backend} (${backend.whyNl})`);
-    // A run that is already there goes on from where it stands, also when nobody says what happened: a
-    // loep that was killed, or a regie that stopped with an error. Without this the regie would begin the
-    // skill at the first step, in a run that has one behind it.
-    let resumeNl = options.resumeNl ?? (fresh ? null : continueNl(run));
+    // Said in the log, so a run of hours can be read back without guessing what answered.
+    log(`regie: ${choiceNl(choice)}`);
     log(`regie start${resumeNl ? " (hervat)" : ""}: ${run}`);
 
     let continues = options.byPerson === true ? 0 : known.continues;
     for (;;) {
+      let regiePid: number | null = null;
       const before = runSnapshot(run);
       let result: Awaited<ReturnType<typeof startRegie>>;
       try {
         result = await startRegie({
-          backend: backend.backend,
-          args: regieArgs(backend.backend, regiePrompt({ site, run, atOnce: site.atOnce, resumeNl }), run),
-          // The choice travels with the regie, so `audit waves` starts the agents on the same backend. Without it
-          // a machine with two of them could run the regie on one and the waves on the other.
-          env: { ...regieEnvOf(backend.backend), LOEP_REGIE: backend.backend },
+          choice,
+          args: regieArgs(choice, regiePrompt({ site, run, atOnce: site.atOnce, resumeNl }), run),
+          // `audit waves` reads the choice of this run from the state, so the regie and the waves cannot differ.
+          env: regieEnvOf(choice),
           cwd: dir,
           transcript: transcriptPath(site),
           onStep: (found) => {
@@ -284,23 +409,30 @@ export async function runSite(options: SiteRunOptions): Promise<SiteState> {
             step = found;
             // Written as it changes, so `loep status <site>` in another window says what the regie is doing now
             // and not what it was doing when it last stopped (#748). One write per step, not per line of the stream.
-            updateSite(statePath(), site.slug, { step: found });
+            note({ step: found });
             options.onStep?.(found);
           },
           onStart: (pid) => {
-            updateSite(statePath(), site.slug, { regiePid: pid, regieSince: new Date().toISOString() });
+            regiePid = pid;
+            note({ regiePid: pid, regieSince: new Date().toISOString() });
           },
         });
       } catch (error) {
         log(`de regie startte niet: ${error instanceof Error ? error.message : String(error)}`);
-        return finish(updateSite(statePath(), site.slug, { phase: "fout", pid: null, regiePid: null, regieSince: null, step: "start" }));
+        return settle({ phase: "fout", pid: null, regiePid: null, regieSince: null, step: "start" });
       }
-      // The regie is gone when its stream closes; what it left behind decides the rest.
-      updateSite(statePath(), site.slug, { regiePid: null, regieSince: null });
-      if (result.interrupted) {
+      // The regie is gone when its stream closes; what it left behind decides the rest. Not after a stop: that
+      // also ends a filter in a start script, which closes the stream while the agent still stops. Only then
+      // does loep wait for the group, because after a normal turn a tunnel of the script may stay in it.
+      const interrupted = result.interrupted || stopped();
+      const agentRuns = (): boolean => regiePid !== null && groupRuns(regiePid);
+      for (const until = Date.now() + STOP_MS; interrupted && agentRuns() && Date.now() < until; ) await new Promise((done) => setTimeout(done, 100));
+      if (interrupted && agentRuns()) log(`er loopt nog een agent in de groep van de regie (proces ${String(regiePid)}); hervatten kan pas als die weg is`);
+      else note({ regiePid: null, regieSince: null });
+      if (interrupted) {
         // Somebody stopped loep: no next turn and no next site. The run stays for resume.
         log(`regie onderbroken (code ${String(result.code)}${result.signal ? `, signaal ${result.signal}` : ""}, laatste stap ${step ?? "geen"}); de run blijft staan`);
-        return finish(updateSite(statePath(), site.slug, { phase: "gepauzeerd", pid: null, step, continues }));
+        return settle({ phase: "gepauzeerd", pid: null, step, continues, toldNl: null });
       }
 
       const question = readQuestion(dir);
@@ -308,13 +440,19 @@ export async function runSite(options: SiteRunOptions): Promise<SiteState> {
       const grew = runSnapshot(run) !== before;
       log(`regie stopt (code ${String(result.code)}${result.signal ? `, signaal ${result.signal}` : ""}, laatste stap ${step ?? "geen"})`);
       const half = question === null && !sealed;
+      // `verify` above kept loep busy for seconds, and a stop in that time has to be heard before the next turn.
+      await letSignalsIn();
+      if (half && stopped()) {
+        log("loep is gestopt: er komt geen volgende beurt; de run blijft staan");
+        return settle({ phase: "gepauzeerd", pid: null, step, continues, toldNl: null });
+      }
       const space = half && grew ? spaceProblemNl(freeGb(homeDir())) : null;
       if (space !== null) log(`geen volgende beurt: ${space}`);
       if (half && grew && space === null && continues < MAX_CONTINUES) {
         continues += 1;
         resumeNl = continueNl(run);
         log(`de run is niet af en er is geen vraag: beurt ${continues} van ${MAX_CONTINUES}`);
-        updateSite(statePath(), site.slug, { continues, step });
+        note({ continues, step });
         continue;
       }
       if (half && !grew) log("de run is niet veranderd; nog een beurt zou hetzelfde kosten");
@@ -323,7 +461,7 @@ export async function runSite(options: SiteRunOptions): Promise<SiteState> {
       for (const file of handouts) log(`rapport: ${file}`);
       if (phase === "klaar" && handouts.length === 0) log("geen rapport om uit te geven: de run heeft geen evaluation.json, of handout faalde");
       log(`stand: ${phase}`);
-      return finish(updateSite(statePath(), site.slug, { phase, pid: null, step, question, handouts, continues: phase === "klaar" || phase === "vraagt" ? 0 : continues }));
+      return settle({ phase, pid: null, toldNl: null, step, question, handouts, continues: phase === "klaar" || phase === "vraagt" ? 0 : continues });
     }
   } finally {
     // A throw after the timer exists leaves it behind otherwise, and loep would keep writing the warning

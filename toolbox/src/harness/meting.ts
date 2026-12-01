@@ -1,3 +1,4 @@
+import type { RawChoice } from "./backend.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { addSite, readBacklog } from "./backlog.ts";
@@ -43,12 +44,16 @@ export async function silent(fixtures: Fixture[] = FIXTURES): Promise<Fixture[]>
 }
 
 /** Put the fixtures in the backlog of a meting; one that is already there keeps its settings. */
-export function prepareBacklog(path: string): { added: Fixture[] } {
+export function prepareBacklog(path: string, choose: () => RawChoice | null): { added: Fixture[] } {
   const known = new Set(readBacklog(path).sites.map((site) => site.slug));
   const added: Fixture[] = [];
   for (const fixture of FIXTURES) {
     if (known.has(fixture.slug)) continue;
+    // Only now: whoever has both testwebsites already needs no settings.
+    const choice = choose();
+    if (choice === null) throw new Error("loep weet nog niet met welke agent en welk model de meting draait; draai eerst loep setup");
     addSite(path, {
+      choice,
       url: fixture.url,
       slug: fixture.slug,
       name: fixture.name,

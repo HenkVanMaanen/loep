@@ -1,3 +1,5 @@
+import { groupRuns } from "./process.ts";
+import type { Choice } from "./backend.ts";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
@@ -48,6 +50,10 @@ export interface SiteState {
   step: string | null;
   question: Question | null;
   version: Version | null;
+  /** What the run started with; a resume on anything else is refused. Null before the first start. */
+  choice: Choice | null;
+  /** What the earlier runs of this site started with, by run folder: after `--new` those can still be worked on. Null when nobody knows. */
+  earlierChoices: Record<string, Choice | null>;
   /** The process of loep that runs this site, so a lock left by a killed process is recognised as stale. */
   pid: number | null;
   /**
@@ -63,6 +69,11 @@ export interface SiteState {
   handouts: string[];
   /** What a person did through loep (answer, sign, decide, statement) since the regie stopped, for the next resume. */
   humanNl: string | null;
+  /**
+   * What a person said that went to the regie that runs now. It stays until that regie asks something, is done
+   * or is stopped, so a crash or a regie that never started does not lose it.
+   */
+  toldNl: string | null;
   /**
    * The lowest free space of this episode: what a run saw while the disk was below the floor, until a look
    * found it above the floor again. A look that finds more room than that does not overwrite it. Null when
@@ -80,7 +91,7 @@ export interface State {
 }
 
 export function emptySite(slug: string): SiteState {
-  return { slug, phase: "nieuw", run: null, startedAt: null, updatedAt: new Date().toISOString(), step: null, question: null, version: null, pid: null, regiePid: null, regieSince: null, continues: 0, handouts: [], humanNl: null, lowSpaceGb: null, lowSpaceFloorGb: null };
+  return { slug, phase: "nieuw", run: null, startedAt: null, updatedAt: new Date().toISOString(), step: null, question: null, version: null, choice: null, earlierChoices: {}, pid: null, regiePid: null, regieSince: null, continues: 0, handouts: [], humanNl: null, toldNl: null, lowSpaceGb: null, lowSpaceFloorGb: null };
 }
 
 export function readState(path: string): State {
@@ -96,11 +107,27 @@ export function readState(path: string): State {
 export function readStateStrict(path: string): State | null {
   if (!existsSync(path)) return { sites: {} };
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<State>;
-    return { sites: parsed.sites && typeof parsed.sites === "object" ? parsed.sites : {} };
+    // Valid JSON that is no state is as unreadable as broken JSON: taken for empty, it would be overwritten.
+    const { sites } = JSON.parse(readFileSync(path, "utf8")) as Partial<State>;
+    return sites !== null && typeof sites === "object" && !Array.isArray(sites) ? { sites } : null;
   } catch {
     return null;
   }
+}
+
+/** The one thing to say about a state that does not read: what is in it is nowhere else. */
+export const brokenStateNl = (path: string): string =>
+  `de stand in ${path} is niet te lezen; herstel het bestand. Verwijder het niet: daarin staat waarop elke run draait en welke regie nog loopt`;
+
+/**
+ * The state, for whoever is about to start or write something. A file that does not parse is an error: what
+ * a run works with and which regie still runs is only there, and taking it for empty would lose both for
+ * every site (#787).
+ */
+export function readStateOrThrow(path: string): State {
+  const state = readStateStrict(path);
+  if (state === null) throw new Error(brokenStateNl(path));
+  return state;
 }
 
 export function writeState(path: string, state: State): void {
@@ -179,9 +206,18 @@ export function releaseStateLock(lock: string, token: string): void {
 
 /** Change what loep knows about one site and write it back. */
 export function updateSite(path: string, slug: string, patch: Partial<SiteState>): SiteState {
+  return changeSite(path, slug, () => patch);
+}
+
+/**
+ * Change one site by what it is now, in one step: `decide` sees the state nobody else can write, and an
+ * error from it leaves everything as it was.
+ */
+export function changeSite(path: string, slug: string, decide: (now: SiteState) => Partial<SiteState>): SiteState {
   return withStateLock(path, () => {
-    const state = readState(path);
-    const next: SiteState = { ...siteState(state, slug), ...patch, slug, updatedAt: new Date().toISOString() };
+    const state = readStateOrThrow(path);
+    const now = siteState(state, slug);
+    const next: SiteState = { ...now, ...decide(now), slug, updatedAt: new Date().toISOString() };
     state.sites[slug] = next;
     writeState(path, state);
     return next;
@@ -244,7 +280,10 @@ export function isGone(site: SiteState): boolean {
  * same evidence.
  */
 export function regieRuns(site: SiteState): boolean {
-  return site.regiePid !== null && site.regieSince !== null && stillRuns(site.regiePid, site.regieSince);
+  if (site.regiePid === null || site.regieSince === null) return false;
+  // Without its leader the group can still hold the agent that a start script left behind. While it does,
+  // no other process gets its number.
+  return alive(site.regiePid) ? stillRuns(site.regiePid, site.regieSince) : groupRuns(site.regiePid);
 }
 
 /** The stand of a site in one phrase, for `list` and `status`. */

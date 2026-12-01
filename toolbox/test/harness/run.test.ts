@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,8 +8,10 @@ import type { Site } from "../../src/harness/backlog.ts";
 import { toolboxCli } from "../../src/harness/paths.ts";
 import { stepOf } from "../../src/harness/backend.ts";
 import { isSealed, readQuestion, readTranscript, runSnapshot } from "../../src/harness/run.ts";
-import { gbPerRun, handOutMissing, runSite, spaceForRunNl, spaceProblemNl, spaceStep } from "../../src/harness/runner.ts";
-import { readState, siteState, updateSite } from "../../src/harness/state.ts";
+import { gbPerRun, handOutMissing, runSite as runSiteFor, spaceForRunNl, spaceProblemNl, spaceStep, NotStartedError, StoppedError } from "../../src/harness/runner.ts";
+import { choiceOfRun } from "../../src/harness/waves.ts";
+import { signalGroup } from "../../src/harness/process.ts";
+import { readState, siteState, updateSite, regieRuns } from "../../src/harness/state.ts";
 
 /** The fake regie seals the way the regie does: with loep, so that `verify` agrees. */
 const SEAL = `node ${toolboxCli} seal --run "$run" >/dev/null`;
@@ -29,17 +31,21 @@ const site = (overrides: Partial<Site> = {}): Site => ({
   atOnce: 3,
   navigationDelay: null,
   mailbox: null,
+  choice: { agent: "claude", model: "proefmodel", command: null, passEnv: [] },
   vendorTags: [],
   note: "",
   ...overrides,
 });
 
-/** A home of loep in a temporary folder, with a `vlam-claude` on the path that does what the body says. */
+/** `runSite` on a model that answers; a test of the question itself gives its own probe. */
+const runSite = (options: Parameters<typeof runSiteFor>[0]): ReturnType<typeof runSiteFor> => runSiteFor({ probe: async () => null, ...options });
+
+/** A home of loep in a temporary folder, with a `claude` on the path that does what the body says. */
 function fakeHome(body: string): string {
   const home = mkdtempSync(join(tmpdir(), "backlog-home-"));
   const bin = join(home, "bin");
   mkdirSync(bin, { recursive: true });
-  writeFileSync(join(bin, "vlam-claude"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "claude"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
   process.env["LOEP_HOME"] = home;
   // De schijf van de machine waar de proef draait zegt niets over wat hier getest wordt.
   process.env["LOEP_MIN_FREE_GB"] = "0";
@@ -484,4 +490,287 @@ test("de groei van een run is wat er in de run bij kwam, niet de wijzigingstijd 
   } finally {
     rmSync(run, { recursive: true, force: true });
   }
+});
+
+test("een run houdt zijn agent en model, en hervatten op iets anders laat alles zoals het was (#787)", async () => {
+  const home = fakeHome(`echo "$@" > args.txt
+echo "# Vraag
+
+Mag het?" > vraag.md
+echo '{"type":"result","result":"klaar"}'`);
+  const first = await runSite({ site: site() });
+  assert.deepEqual(first.choice, site().choice);
+  assert.match(readFileSync(join(home, ".loep", "voorbeeld.nl", "args.txt"), "utf8"), /--model proefmodel/);
+  assert.match(readFileSync(join(home, ".loep", "voorbeeld.nl", "loep.log"), "utf8"), /regie: claude met proefmodel/);
+
+  const path = join(home, ".loep", "state.json");
+  const before = readFileSync(path, "utf8");
+  await assert.rejects(() => runSite({ site: site({ choice: { ...site().choice, model: "ander-model" } }), resumeNl: "Ga door.", byPerson: true }), /begonnen op claude met proefmodel en de backlog zegt nu claude met ander-model.*--new/s);
+  assert.equal(readFileSync(path, "utf8"), before);
+  assert.ok(existsSync(join(home, ".loep", "voorbeeld.nl", "vraag.md")), "de vraag staat er nog");
+
+  // Een ander startcommando is ook een andere keuze; een andere naam voor de sleutel niet.
+  await assert.rejects(() => runSite({ site: site({ choice: { ...site().choice, command: "start-agent" } }) }), /gestart met start-agent/);
+  process.env["EEN_SLEUTEL"] = "x";
+  assert.equal((await runSite({ site: site({ choice: { ...site().choice, passEnv: ["EEN_SLEUTEL"] } }) })).run, first.run);
+  delete process.env["EEN_SLEUTEL"];
+
+  const fresh = await runSite({ site: site({ choice: { ...site().choice, model: "ander-model" } }), newRun: true });
+  assert.equal(fresh.choice?.model, "ander-model");
+  assert.notEqual(fresh.run, first.run);
+});
+
+test("een site zonder agent en model begint niet, en loep zegt welke regels erbij moeten (#787)", async () => {
+  const home = fakeHome("touch gestart");
+  await assert.rejects(() => runSite({ site: site({ choice: { agent: "", model: "", command: null, passEnv: [] } }) }), /agent en model ontbreken.*agent: opencode\n {2}model: <provider>\/<model>/s);
+  assert.equal(existsSync(join(home, ".loep", "voorbeeld.nl", "gestart")), false);
+  assert.equal(readState(join(home, ".loep", "state.json")).sites["voorbeeld.nl"], undefined);
+});
+
+/** Every file under a folder with its content, to show that nothing changed. */
+const contents = (dir: string): Record<string, string> =>
+  Object.fromEntries(
+    readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => join(entry.parentPath, entry.name))
+      .sort()
+      .map((path) => [path, readFileSync(path, "utf8")]),
+  );
+
+test("een model dat niet antwoordt verandert niets, ook niet bij een run waarvan de map weg is (#787)", async () => {
+  const home = fakeHome(`echo start >> starts
+echo "Mag het?" > vraag.md
+echo '{"type":"result","result":"klaar"}'`);
+  const first = await runSite({ site: site() });
+  const asked: string[] = [];
+  const silent = async (choice: { model: string }): Promise<string> => {
+    asked.push(choice.model);
+    return "geen antwoord";
+  };
+  const before = contents(home);
+  await assert.rejects(() => runSite({ site: site(), resumeNl: "Ga door.", byPerson: true, probe: silent }), NotStartedError);
+  assert.deepEqual(contents(home), before);
+  // Zonder de map begint er een nieuwe run, en dan mag er een ander model in de backlog staan. Dat krijgt de vraag ook.
+  rmSync(first.run!, { recursive: true });
+  const gone = contents(home);
+  await assert.rejects(() => runSite({ site: site({ choice: { ...site().choice, model: "stil-model" } }), resumeNl: "Ga door.", byPerson: true, probe: silent }), /stil-model werkt niet/);
+  assert.deepEqual(asked, ["proefmodel", "stil-model"]);
+  assert.deepEqual(contents(home), gone);
+});
+
+test("bij een andere keuze of versie krijgt het model geen vraag (#787)", async () => {
+  fakeHome("echo '{\"type\":\"result\",\"result\":\"klaar\"}'");
+  await runSite({ site: site() });
+  const probe = async (): Promise<null> => assert.fail("er is een vraag gesteld");
+  await assert.rejects(() => runSite({ site: site({ choice: { ...site().choice, model: "ander-model" } }), probe }), /begonnen op/);
+});
+
+test("met een stand die niet te lezen is start er niets, en het bestand blijft zoals het is (#787)", async () => {
+  const home = fakeHome("echo start >> starts");
+  await runSite({ site: site() });
+  const path = join(home, ".loep", "state.json");
+  writeFileSync(path, "{kapot");
+  const before = contents(home);
+  const probe = async (): Promise<null> => assert.fail("er is een vraag gesteld");
+  await assert.rejects(() => runSite({ site: site({ choice: { ...site().choice, model: "ander-model" } }), probe }), /is niet te lezen/);
+  assert.throws(() => updateSite(path, "voorbeeld.nl", { phase: "klaar" }), /is niet te lezen/);
+  // Ook als het bestand stukgaat terwijl het model nadenkt.
+  writeFileSync(path, '{"sites":{}}');
+  const breaks = async (): Promise<null> => {
+    writeFileSync(path, "{kapot");
+    return null;
+  };
+  await assert.rejects(() => runSite({ site: site(), newRun: true, probe: breaks }), /is niet te lezen/);
+  assert.deepEqual(contents(home), before);
+});
+
+test("gaat de stand stuk terwijl de regie loopt, dan komt haar vraag toch bij de mens (#787)", async () => {
+  const home = fakeHome(`echo start >> starts
+cp ../state.json ../goed.json
+printf '{kapot' > ../state.json
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Workflow","input":{}}]}}'
+sleep 0.3
+echo "Mag het?" > vraag.md
+echo '{"type":"result","result":"klaar"}'`);
+  const dir = join(home, ".loep", "voorbeeld.nl");
+  const problems: string[] = [];
+  const state = await runSite({ site: site(), onUnsaved: (problem) => problems.push(problem) });
+  assert.deepEqual([state.phase, state.question?.textNl], ["vraagt", "Mag het?"]);
+  assert.match(problems.join(), /is niet bewaard: .*is niet te lezen/);
+  const log = readFileSync(join(dir, "loep.log"), "utf8");
+  assert.match(log, /de stand is niet bij te werken/);
+  assert.match(log, /stand: vraagt/);
+  // Na het herstel van het bestand staat de vraag er nog, en er start geen regie overheen.
+  writeFileSync(join(home, ".loep", "state.json"), readFileSync(join(home, ".loep", "goed.json")));
+  const shown = await runSite({ site: site(), probe: async () => assert.fail("er is een vraag aan het model gesteld") });
+  assert.deepEqual([shown.phase, shown.question?.textNl, shown.run], ["vraagt", "Mag het?", state.run]);
+  assert.ok(existsSync(join(dir, "vraag.md")));
+  assert.equal(readFileSync(join(dir, "starts"), "utf8").trim(), "start");
+});
+
+/** The run fails the way another command would change it while the model thinks. */
+const during = (change: () => void) => async (): Promise<null> => {
+  change();
+  return null;
+};
+
+test("wat er tijdens de vraag verandert gaat niet verloren (#787)", async () => {
+  const home = fakeHome(`echo start >> starts
+echo "$@" > args.txt
+echo '{"type":"result","result":"klaar"}'`);
+  const path = join(home, ".loep", "state.json");
+  const starts = (): number => readFileSync(join(home, ".loep", "voorbeeld.nl", "starts"), "utf8").trim().split("\n").length;
+  const first = await runSite({ site: site() });
+  // Een pauze wint van een start.
+  await assert.rejects(() => runSite({ site: site(), probe: during(() => updateSite(path, "voorbeeld.nl", { phase: "gepauzeerd" })) }), /de stand veranderde/);
+  assert.equal(readState(path).sites["voorbeeld.nl"]?.phase, "gepauzeerd");
+  assert.equal(starts(), 1);
+  // Een stap van een mens komt bij de regie, en daarna pas is de aantekening weg. Ook zonder resume.
+  for (const options of [{}, { byPerson: true, resumeNl: (now: { humanNl: string | null }) => now.humanNl ?? "niets" }]) {
+    await runSite({ site: site(), ...options, probe: during(() => updateSite(path, "voorbeeld.nl", { humanNl: "De mens tekende net." })) });
+    assert.match(readFileSync(join(home, ".loep", "voorbeeld.nl", "args.txt"), "utf8"), /De mens tekende net\./);
+    assert.equal(readState(path).sites["voorbeeld.nl"]?.humanNl, null);
+  }
+  // Een run die intussen weg is krijgt geen lege map onder zijn oude naam.
+  await assert.rejects(() => runSite({ site: site(), probe: during(() => rmSync(first.run!, { recursive: true })) }), /ingepakt of verplaatst/);
+  assert.equal(existsSync(first.run!), false);
+  assert.equal(starts(), 3);
+});
+
+test("een stop terwijl loep het zegel nakijkt geeft geen volgende beurt (#787)", async () => {
+  const home = fakeHome(`echo beurt >> beurten
+while [ $# -gt 0 ]; do case "$1" in --add-dir) run="$2"; shift ;; esac; shift; done
+echo groei > "$run/groei-$$.txt"
+echo '{}' > "$run/evidence-index.json"
+echo '{"type":"result","result":"nog niet klaar"}'`);
+  // Het zegel van een eerdere beurt klopt niet meer, dus loep kijkt het na en de run is nog niet af.
+  // loep wacht zonder pauze op verify. Pas daarna kan de stop binnenkomen, en dan is de regie al klaar.
+  const verifying = join(home, "verify");
+  writeFileSync(join(home, "bin", "node"), `#!/bin/sh\ncase "$*" in *" verify "*) touch '${verifying}'; sleep 0.3 ;; esac\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+  const stop = new AbortController();
+  const timer = setInterval(() => {
+    if (existsSync(verifying)) stop.abort();
+  }, 5);
+  const state = await runSite({ site: site(), signal: stop.signal }).finally(() => clearInterval(timer));
+  assert.ok(existsSync(verifying), "verify draaide");
+  assert.equal(state.phase, "gepauzeerd");
+  assert.equal(readFileSync(join(home, ".loep", "voorbeeld.nl", "beurten"), "utf8").trim(), "beurt");
+  rmSync(join(home, "bin", "node"));
+});
+
+test("een agent achter een startscript zonder exec houdt een tweede regie tegen (#787)", { timeout: 60_000 }, async () => {
+  const home = fakeHome("exit 1");
+  // Zo laat kill -9 op loep en op het script het achter: de leider van de groep is weg, de agent niet.
+  const script = spawn("/bin/sh", ["-c", "sleep 60 & echo $! > pid.tmp && mv pid.tmp pid; exit 0"], { cwd: home, detached: true, stdio: "ignore" });
+  const since = new Date().toISOString();
+  await new Promise((resolve) => script.on("exit", resolve));
+  const agentPid = Number(readFileSync(join(home, "pid"), "utf8"));
+  const path = join(home, ".loep", "state.json");
+  try {
+    updateSite(path, "voorbeeld.nl", { phase: "loopt", pid: 999_999, regiePid: script.pid!, regieSince: since });
+    assert.equal(regieRuns(readState(path).sites["voorbeeld.nl"]!), true);
+    await assert.rejects(() => runSite({ site: site() }), /de regie van voorbeeld.nl loopt nog/);
+    assert.equal(signalGroup(script.pid!, "SIGTERM"), true);
+    for (let turn = 0; turn < 100 && regieRuns(readState(path).sites["voorbeeld.nl"]!); turn += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(regieRuns(readState(path).sites["voorbeeld.nl"]!), false);
+    assert.throws(() => process.kill(agentPid, 0));
+  } finally {
+    signalGroup(script.pid!, "SIGKILL");
+  }
+});
+
+test("json die geen stand is telt niet als een lege stand (#787)", async () => {
+  const home = fakeHome("exit 1");
+  const path = join(home, ".loep", "state.json");
+  mkdirSync(join(home, ".loep"), { recursive: true });
+  for (const wrong of ["{}", "[]", "null", '{"sites":[]}', '{"sites":null}']) {
+    writeFileSync(path, wrong);
+    await assert.rejects(() => runSite({ site: site() }), /is niet te lezen/, wrong);
+    assert.throws(() => updateSite(path, "voorbeeld.nl", { phase: "klaar" }), /is niet te lezen/, wrong);
+    assert.equal(readFileSync(path, "utf8"), wrong);
+  }
+});
+
+test("een oude run waarvan niemand weet waarop hij draaide blijft na --new van het harnas (#787)", async () => {
+  const home = fakeHome("echo '{\"type\":\"result\",\"result\":\"klaar\"}'");
+  const first = await runSite({ site: site() });
+  updateSite(join(home, ".loep", "state.json"), "voorbeeld.nl", { choice: null });
+  await runSite({ site: site(), newRun: true });
+  assert.throws(() => choiceOfRun(first.run!, { agent: "claude", model: "ander-model" }), /loep weet niet waarop/);
+});
+
+test("na een stop start een site niet meer, ook niet als haar model net antwoordt (#787)", async () => {
+  const home = fakeHome("echo start >> starts");
+  const stop = new AbortController();
+  const probe = async (): Promise<null> => {
+    stop.abort();
+    return null;
+  };
+  await assert.rejects(() => runSite({ site: site(), signal: stop.signal, probe }), StoppedError);
+  assert.deepEqual(contents(home), contents(join(home, "bin")));
+});
+
+test("een run zonder vastgelegde keuze gaat niet verder op wat er nu in de backlog staat (#787)", async () => {
+  const home = fakeHome("echo '{\"type\":\"result\",\"result\":\"klaar\"}'");
+  await runSite({ site: site() });
+  updateSite(join(home, ".loep", "state.json"), "voorbeeld.nl", { choice: null });
+  await assert.rejects(() => runSite({ site: site() }), /weet niet waarop de run .* is begonnen/);
+});
+
+test("na --new blijft bekend waarop de vorige run draait (#787)", async () => {
+  fakeHome("echo '{\"type\":\"result\",\"result\":\"klaar\"}'");
+  const first = await runSite({ site: site() });
+  const second = await runSite({ site: site({ choice: { ...site().choice, model: "ander-model" } }), newRun: true });
+  assert.equal(choiceOfRun(first.run!, {}).model, "proefmodel");
+  assert.equal(choiceOfRun(second.run!, {}).model, "ander-model");
+  assert.throws(() => choiceOfRun(first.run!, { model: "ander-model" }), /draait op claude met proefmodel/);
+});
+
+test("wat een mens zei blijft bewaard tot een regie er klaar mee is (#787)", async () => {
+  const home = fakeHome(`echo "$@" > args.txt
+echo '{"type":"result","result":"klaar"}'`);
+  const path = join(home, ".loep", "state.json");
+  const args = (): string => readFileSync(join(home, ".loep", "voorbeeld.nl", "args.txt"), "utf8");
+  const first = await runSite({ site: site() });
+  await runSite({ site: site(), byPerson: true, resumeNl: "De mens tekende." });
+  assert.equal(readState(path).sites["voorbeeld.nl"]?.toldNl, null);
+  // Zo laat een crash het achter: de regie kreeg de tekst, en loep zag haar niet eindigen. Het zegel klopt nog.
+  writeFileSync(join(first.run!, "evidence-index.json"), "{}");
+  writeFileSync(join(home, "bin", "node"), `#!/bin/sh\ncase "$*" in *" verify "*) exit 0 ;; esac\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+  updateSite(path, "voorbeeld.nl", { phase: "loopt", pid: 999_999, toldNl: "De mens nam een besluit." });
+  rmSync(join(home, ".loep", "voorbeeld.nl", "args.txt"));
+  await runSite({ site: site() });
+  assert.match(args(), /De mens nam een besluit\./);
+  // Zonder zo'n stap is dezelfde run gewoon klaar, en start er niets.
+  updateSite(path, "voorbeeld.nl", { phase: "loopt", pid: 999_999 });
+  rmSync(join(home, ".loep", "voorbeeld.nl", "args.txt"));
+  assert.equal((await runSite({ site: site() })).phase, "klaar");
+  assert.equal(existsSync(join(home, ".loep", "voorbeeld.nl", "args.txt")), false);
+  // Een volgende proef moet het echte verify weer krijgen.
+  rmSync(join(home, "bin", "node"));
+});
+
+test("kan loep de mappen niet klaarzetten, dan blijft alles zoals het was (#787)", async () => {
+  const home = fakeHome("echo '{\"type\":\"result\",\"result\":\"klaar\"}'");
+  const path = join(home, ".loep", "state.json");
+  const first = await runSite({ site: site() });
+  const question = { textNl: "Mag het?", command: null };
+  updateSite(path, "voorbeeld.nl", { phase: "vraagt", question, humanNl: "De mens tekende." });
+  // Een bestand op de plek van de map geeft voor elke gebruiker een fout, ook voor root in een container.
+  const dir = join(home, ".loep", "voorbeeld.nl");
+  rmSync(dir, { recursive: true });
+  writeFileSync(dir, "");
+  await assert.rejects(() => runSite({ site: site(), byPerson: true, resumeNl: "Ja." }), NotStartedError);
+  const after = readState(path).sites["voorbeeld.nl"]!;
+  assert.deepEqual([after.phase, after.question, after.humanNl, after.toldNl, after.run], ["vraagt", question, "De mens tekende.", null, first.run]);
+});
+
+test("een oude vraag telt niet meer als de map van haar run weg is (#787)", async () => {
+  const home = fakeHome("echo '{\"type\":\"result\",\"result\":\"klaar\"}'");
+  const first = await runSite({ site: site() });
+  writeFileSync(join(home, ".loep", "voorbeeld.nl", "vraag.md"), "Oude vraag?");
+  updateSite(join(home, ".loep", "state.json"), "voorbeeld.nl", { phase: "loopt", pid: 999_999 });
+  rmSync(first.run!, { recursive: true });
+  const again = await runSite({ site: site() });
+  assert.notEqual(again.phase, "vraagt");
 });

@@ -1,17 +1,21 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
-import { dirname, join, relative, isAbsolute } from "node:path";
-import { agentArgs, chooseBackend, finalTextOf, regieEnvOf, type Backend } from "./backend.ts";
-import { homeDir, stateDir, toolboxCli, workflowFile } from "./paths.ts";
+import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, join, relative, isAbsolute } from "node:path";
+import { agentArgs, choiceNl, finalTextOf, isClaude, notReadyNl, programOf, regieEnvOf, sameChoice, secretValues, toChoice, type Choice, type RawChoice } from "./backend.ts";
+import { probeProblemNl } from "./probe.ts";
+import { signalTree } from "./process.ts";
+import { redact } from "./redact.ts";
+import { homeDir, stateDir, statePath, toolboxCli, workflowFile } from "./paths.ts";
+import { readStateOrThrow } from "./state.ts";
 
 /*
  * The waves of an audit, started by loep and not by the agent: the workflow in
  * `skills/nldd-a11y-audit/onderzoek.workflow.js` is the source of truth for the rounds, the attempts and
  * the pauses, and this file gives it the four things its runtime needs (`args`, `agent`, `parallel`,
- * `log`) on top of whichever agent the machine has.
+ * `log`) on top of the agent and the model of the run.
  *
  * The workflow used to run in the Workflow tool, which only Claude Code has. With these four, the same
- * script runs on `vlam-claude`, `claude` and `opencode`, so the choice of the agent no longer decides
+ * script runs on every agent of `backend.ts`, so the choice of the agent no longer decides
  * whether a site can be audited at all.
  */
 
@@ -19,10 +23,12 @@ export interface WavesOptions {
   run: string;
   /** Agents at the same time; the workflow keeps its own default of three when this is absent. */
   atOnce?: number | null;
-  /** The agent that runs each task; without it the same choice as for the regie. */
-  backend?: Backend | null;
-  /** A model per role (`walks=sonnet`); the workflow checks the roles and the names. */
+  /** The agent and the model of every task, as `choiceOfRun` gives them. */
+  choice: Choice;
+  /** A model per role (`walks=sonnet`), only on Claude Code; the workflow checks the roles and the names. */
   models?: Record<string, string> | null;
+  /** Why the model of a role does not answer, or null; left out, the model is asked. */
+  probe?: ((choice: Choice) => Promise<string | null>) | undefined;
   /** Sites that no agent of this run may open. */
   neverOpen?: string[] | null;
   /** A person said to go on with what is left of the budget for sending. */
@@ -43,6 +49,47 @@ interface AgentOptions {
 export function workDirFor(run: string): string {
   const inside = relative(homeDir(), dirname(run));
   return inside === "" || inside.startsWith("..") || isAbsolute(inside) ? dirname(run) : join(stateDir(), inside);
+}
+
+const realPath = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+
+/**
+ * The agent and the model for the waves of a run. A run of the harness keeps its own in the state, and
+ * flags that say something else are refused: they would mix two models without anybody deciding to. A run
+ * that the harness does not know has nothing written down, so there both flags are needed.
+ */
+export function choiceOfRun(run: string, given: Partial<RawChoice>): Choice {
+  // An unreadable state may well hold this run, so the flags cannot stand in for what it says.
+  const state = readStateOrThrow(statePath());
+  const wanted = realPath(run);
+  let kept: Choice | null = null;
+  for (const site of Object.values(state.sites)) {
+    if (site.run !== null && realPath(site.run) === wanted) {
+      if (site.choice == null) throw new Error("het harnas startte deze run, maar loep weet niet waarop; begin een nieuwe run met --new");
+      kept = site.choice;
+    }
+    for (const [earlier, choice] of Object.entries(site.earlierChoices ?? {})) {
+      if (realPath(earlier) !== wanted) continue;
+      if (choice === null) throw new Error("het harnas startte deze run, maar loep weet niet waarop; begin een nieuwe run met --new");
+      kept ??= choice;
+    }
+  }
+  if (kept !== null) {
+    if (given.passEnv !== undefined) throw new Error("deze run is van het harnas en neemt pass-env uit de backlog; laat --pass-env weg");
+    const asked: RawChoice = { ...kept, ...given };
+    if (!sameChoice(kept, asked)) throw new Error(`deze run draait op ${choiceNl(kept)}, niet op ${choiceNl(asked)}; laat --agent, --model en --command weg`);
+    return kept;
+  }
+  if (given.agent === undefined || given.model === undefined) {
+    throw new Error("waves heeft --agent en --model nodig: deze run is niet door het harnas gestart, en loep kiest zelf geen agent of model");
+  }
+  return toChoice({ agent: given.agent, model: given.model, command: given.command ?? null, passEnv: given.passEnv ?? [] });
 }
 
 /** The instruction that turns an answer into the object the workflow asked for. */
@@ -76,11 +123,15 @@ const live = new Set<ChildProcess>();
  * stream holds an error of the model, has no answer: the promise rejects, and the workflow counts it as
  * no attempt instead of a failed one, so its task comes back in the next round.
  */
-export function runAgent(backend: Backend, prompt: string, options: AgentOptions, cwd: string, run: string): Promise<string> {
+export function runAgent(choice: Choice, prompt: string, options: AgentOptions, cwd: string, run: string): Promise<string> {
+  const program = programOf(choice);
   return new Promise((resolve, reject) => {
-    const child = spawn(backend, agentArgs(backend, prompt, run, typeof options.model === "string" ? options.model : null), {
+    // The model of the run, unless a person gave this role another one with --models. Only the command line
+    // gets that one: a start command can pick its key by the model, and that stays the model of the run.
+    const own = typeof options.model === "string" ? { ...choice, model: options.model } : choice;
+    const child = spawn(program, agentArgs(own, prompt, run), {
       cwd,
-      env: regieEnvOf(backend),
+      env: regieEnvOf(choice),
       stdio: ["ignore", "pipe", "pipe"],
     });
     live.add(child);
@@ -96,15 +147,15 @@ export function runAgent(backend: Backend, prompt: string, options: AgentOptions
     });
     child.on("error", (error) => {
       live.delete(child);
-      reject(new Error(`${backend} start niet: ${error.message}`));
+      reject(new Error(`${program} start niet: ${error.message}`));
     });
     child.on("close", (code) => {
       live.delete(child);
-      const answer = finalTextOf(backend, out);
-      const last = err.trim().split("\n").at(-1) ?? "";
+      const answer = finalTextOf(choice.agent, out);
+      const last = redact(err.trim().split("\n").at(-1) ?? "", secretValues(choice));
       if (answer === null || code !== 0) {
         const why = last === "" ? "" : `: ${last}`;
-        reject(new Error(`${backend} gaf geen antwoord (code ${String(code)})${why}`));
+        reject(new Error(`${program} gaf geen antwoord (code ${String(code)})${why}`));
         return;
       }
       resolve(answer);
@@ -123,18 +174,18 @@ export function workflowFunction(): (...values: unknown[]) => Promise<Record<str
 }
 
 /** The workflow's `agent()`, with one retry when it asked for a shape and the answer was not that shape. */
-function agentFactory(backend: Backend, cwd: string, run: string, log: (line: string) => void): (prompt: string, options?: AgentOptions) => Promise<unknown> {
+function agentFactory(choice: Choice, cwd: string, run: string, log: (line: string) => void): (prompt: string, options?: AgentOptions) => Promise<unknown> {
   return async (prompt: string, options: AgentOptions = {}) => {
     const label = options.label ?? "agent";
     const asked = options.schema === undefined ? prompt : schemaPrompt(prompt, options.schema);
     const started = Date.now();
     log(`${label} begint`);
-    let answer = await runAgent(backend, asked, options, cwd, run);
+    let answer = await runAgent(choice, asked, options, cwd, run);
     if (options.schema !== undefined) {
       let parsed = jsonIn(answer);
       if (parsed === null) {
         log(`${label}: geen JSON in het antwoord, één nieuwe poging`);
-        answer = await runAgent(backend, `${asked}\n\nJe vorige antwoord was geen JSON-object. Antwoord nu met alleen het JSON-object.`, options, cwd, run);
+        answer = await runAgent(choice, `${asked}\n\nJe vorige antwoord was geen JSON-object. Antwoord nu met alleen het JSON-object.`, options, cwd, run);
         parsed = jsonIn(answer);
       }
       if (parsed === null) {
@@ -158,12 +209,21 @@ export async function runWaves(options: WavesOptions): Promise<Record<string, un
   // stderr, because the answer of the command is the history on stdout: a person reading along sees the
   // same lines, and whoever pipes the answer gets JSON and nothing else.
   const log = options.log ?? ((line: string): void => console.error(line));
-  let backend = options.backend ?? null;
-  if (backend === null) {
-    const chosen = chooseBackend();
-    backend = chosen.backend;
-    log(`golven op ${backend} (${chosen.whyNl})`);
+  const { choice } = options;
+  if (!isClaude(choice.agent) && Object.keys(options.models ?? {}).length > 0) {
+    throw new Error(`--models werkt alleen bij claude; op ${choice.agent} draait elke rol op het model van de run (${choice.model})`);
   }
+  const roleModels = [...new Set(Object.values(options.models ?? {}))];
+  if (roleModels.length > 0 && choice.command !== null && basename(choice.command) === "vlam-claude") {
+    throw new Error("--models werkt niet met vlam-claude: dat script zet elke rol op het model van de run");
+  }
+  const missing = notReadyNl(choice);
+  if (missing !== null) throw new Error(`de golven starten niet: ${missing}. loep kiest geen andere agent`);
+  for (const model of roleModels) {
+    const silent = await (options.probe ?? probeProblemNl)({ ...choice, model });
+    if (silent !== null) throw new Error(`de golven starten niet: ${choiceNl({ ...choice, model })} werkt niet: ${silent}`);
+  }
+  log(`golven op ${choiceNl(choice)}`);
   const cwd = workDirFor(options.run);
   // A run of the harness always has its work folder; one started by hand may not.
   mkdirSync(cwd, { recursive: true, mode: 0o700 });
@@ -172,11 +232,7 @@ export async function runWaves(options: WavesOptions): Promise<Record<string, un
   const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
   const forward = (signal: NodeJS.Signals): void => {
     for (const child of live) {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // The agent is already gone.
-      }
+      if (child.pid !== undefined) signalTree(child.pid, "SIGTERM");
     }
     process.off(signal, forward);
     process.kill(process.pid, signal);
@@ -193,7 +249,7 @@ export async function runWaves(options: WavesOptions): Promise<Record<string, un
   };
   return workflow(
     args,
-    agentFactory(backend, cwd, options.run, log),
+    agentFactory(choice, cwd, options.run, log),
     (thunks: Array<() => Promise<unknown>>) => Promise.all(thunks.map((thunk) => thunk())),
     log,
   );
