@@ -12,12 +12,14 @@ De map `versies/` zegt per versie van loep wanneer die het laatst als geheel is 
 {
   "version": "0.11.0",
   "measuredAt": "2026-10-25",
+  "agent": "opencode",
+  "model": "vlam/vlam-code-vast",
   "againstNl": "het oordeel van een menselijke deskundige op drie sites",
   "resultNl": "Eén of twee zinnen met de uitkomst, met getallen."
 }
 ```
 
-`evaluate` leest het bestand van zijn eigen versie, en het rapport zet de zin onder "Betrouwbaarheid en beperkingen". Is er voor een versie geen bestand, dan staat er dat deze versie niet is vergeleken met het oordeel van een menselijke deskundige en niet als geheel is gemeten op de testsite. De meting voor een release draait met `loep dev meting` op OpenCode met VLAM. Noem de agent en het model in `resultNl`, want een ander model kan tot een andere uitkomst komen. Schrijf het bestand alleen na een meting van de hele versie, niet na een meting van een paar criteria (`tasks --only`). `just release-prepare` weigert een versie zonder dit bestand, tenzij met `--unmeasured "<reden>"`; zie [CONTRIBUTING.md](../CONTRIBUTING.md#versies).
+`evaluate` leest het bestand van zijn eigen versie, en het rapport zet de zin onder "Betrouwbaarheid en beperkingen". Is er voor een versie geen bestand, dan staat er dat deze versie niet is vergeleken met het oordeel van een menselijke deskundige en niet als geheel is gemeten op de testsite. De meting voor een release draait met `loep dev meting` op OpenCode met VLAM. Zet bij `agent` en `model` wat er in de backlog van de meting staat. Voor een release zijn beide verplicht, want een ander model kan tot een andere uitkomst komen. Het rapport noemt ze en zegt of loep voor de rondgangen en oordelen van het onderzoek dezelfde combinatie gebruikte. Gebruikte loep een andere, of is dat niet volledig vastgelegd, dan staat dat er. De bestanden tot en met 0.38.0 hebben deze velden niet. Gebruikt `evaluate` zo'n bestand, dan zegt het rapport dat niet bekend is waarmee is gemeten. Schrijf het bestand alleen na een meting van de hele versie, niet na een meting van een paar criteria (`tasks --only`). `just release-prepare` weigert een versie zonder dit bestand, tenzij met `--unmeasured "<reden>"`; zie [CONTRIBUTING.md](../CONTRIBUTING.md#versies).
 
 De toolbox heet nu loep. De oudste verslagen in deze map zijn geschreven toen ze nog opendeur heette en een commando in een sessie met `tg` begon; ze blijven staan zoals ze zijn.
 

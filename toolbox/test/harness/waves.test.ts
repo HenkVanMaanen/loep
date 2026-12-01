@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { AGENTS_LOG, readJudgedOn } from "../../src/lib/judged-on.ts";
 import type { Choice } from "../../src/harness/backend.ts";
 import { signalGroup } from "../../src/harness/process.ts";
 import { updateSite } from "../../src/harness/state.ts";
@@ -121,6 +122,7 @@ async function withHome(body: (home: string) => Promise<void>): Promise<void> {
   } finally {
     if (before === undefined) delete process.env["LOEP_HOME"];
     else process.env["LOEP_HOME"] = before;
+    rmSync(home, { recursive: true, force: true });
   }
 }
 
@@ -205,4 +207,36 @@ await runWaves({ run: ${JSON.stringify(join(dir, "run"))}, choice: ${JSON.string
   } finally {
     signalGroup(child.pid!, "SIGKILL");
   }
+});
+
+test("de golven leggen vast waarmee een rondgang en een oordeel zijn gemaakt, en niet waarmee de stand is opgevraagd (#794)", { timeout: 60_000 }, async () => {
+  // De stand geeft eerst een rondgang, dan een oordeel, en dan is de run klaar.
+  const dir = fakeClaude(`case "$2" in
+  *"audit pending"*) n=$(cat stand 2>/dev/null || echo 0); echo $((n + 1)) > stand
+    case $n in
+      0) phase=walks; walks='{\\"id\\":\\"start\\",\\"attempts\\":0}'; judges= ;;
+      1) phase=judges; walks=; judges='{\\"id\\":\\"1.1.1\\",\\"attempts\\":0}' ;;
+      *) phase=done; walks=; judges= ;;
+    esac
+    printf '{"type":"result","result":"{\\\\"phase\\\\":\\\\"%s\\\\",\\\\"walks\\\\":[%s],\\\\"judges\\\\":[%s],\\\\"verifiers\\\\":[],\\\\"finishers\\\\":[]}"}\\n' "$phase" "$walks" "$judges" ;;
+  *) echo gestart >> werk; printf '%s\\n' '{"type":"result","result":"klaar"}' ;;
+esac`);
+  await withHome(async (home) => {
+    const run = join(home, "voorbeeld.nl", "2026-12-01");
+    mkdirSync(run, { recursive: true });
+    const result = await withPath(dir, async () => runWaves({ run, choice: CLAUDE, models: { stand: "haiku", walks: "sonnet" }, probe: async () => null, log: () => {} }));
+    assert.equal(result["last"], "done", JSON.stringify(result));
+    assert.deepEqual(readJudgedOn(run), [{ agent: "claude", model: "sonnet" }, { agent: "claude", model: "proefmodel" }]);
+    // Is het niet vast te leggen, dan start er geen agent en noemt de fout het bestand. Een map op die plek geeft voor elke gebruiker een fout.
+    rmSync(join(run, AGENTS_LOG));
+    mkdirSync(join(run, AGENTS_LOG));
+    assert.ok(existsSync(join(workDirFor(run), "werk")), "eerst startten er wel agents");
+    for (const file of ["stand", "werk"]) rmSync(join(workDirFor(run), file));
+    await assert.rejects(
+      withPath(dir, async () => runWaves({ run, choice: CLAUDE, log: () => {} })),
+      /agents\.jsonl in de run is niet bij te werken, dus er start geen agent/,
+    );
+    assert.equal(existsSync(join(workDirFor(run), "werk")), false);
+  });
+  rmSync(dir, { recursive: true, force: true });
 });

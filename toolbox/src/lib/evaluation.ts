@@ -1,3 +1,4 @@
+import { comparedWithMeasurementNl, measuredWithNl, type JudgedOn } from "./judged-on.ts";
 import type { Sample } from "../commands/sample.ts";
 import type { Purpose } from "./purpose.ts";
 import type { Basis } from "./basis.ts";
@@ -357,6 +358,11 @@ export interface Evaluation {
   aiGenerated?: AiGenerated;
   /** When this version of loep was last measured as a whole, against what, and what came out; null when it never was. Absent in older evaluations. */
   versionAccuracy?: VersionAccuracy | null;
+  /**
+   * The agents and models that `audit waves` made the walks and verdicts with; null when that is not known for
+   * all of them. Unlike `judgment.models` this is what loep passed along. Absent in older evaluations (#794).
+   */
+  judgedOn?: JudgedOn[] | null;
   /** Only in a run on a test site with a key: how this judgement stands against the defects built into that site. Absent for every other run, and in older evaluations (#781). */
   keyCheck?: KeyCheck;
   judgment: {
@@ -608,14 +614,25 @@ export interface VersionAccuracy {
   againstNl: string;
   /** What came out, in a sentence or two, with numbers. */
   resultNl: string;
+  /** What the measurement ran on. Absent in the files and evaluations from before this was kept (#794). */
+  agent?: string;
+  model?: string;
 }
 
 /** What the report says when this version was never measured as a whole. */
 export const VERSION_NOT_MEASURED_NL = "Deze versie van loep is niet vergeleken met het oordeel van een menselijke deskundige, en is niet als geheel gemeten op de testsite.";
 
 /** The sentence about how accurate this version of loep is, for the report. */
-export const versionAccuracyNl = (accuracy: VersionAccuracy | null | undefined, dateNl: (iso: string) => string): string =>
-  accuracy ? `Deze versie van loep (${accuracy.version}) is het laatst als geheel gemeten op ${dateNl(accuracy.measuredAt)}, tegen ${accuracy.againstNl.replace(/\.$/, "")}. Uitkomst: ${accuracy.resultNl}` : VERSION_NOT_MEASURED_NL;
+export function versionAccuracyNl(accuracy: VersionAccuracy | null | undefined, dateNl: (iso: string) => string, judgedOn?: JudgedOn[] | null): string {
+  if (!accuracy) return VERSION_NOT_MEASURED_NL;
+  const { version, measuredAt, againstNl, resultNl, agent, model } = accuracy;
+  const measured = agent === undefined || model === undefined ? null : { agent, model };
+  const withNl = measured === null ? "" : ` met ${measuredWithNl(measured)}`;
+  const text = `Deze versie van loep (${version}) is het laatst als geheel gemeten op ${dateNl(measuredAt)}${withNl}, tegen ${againstNl.replace(/\.$/, "")}. Uitkomst: ${resultNl}`;
+  // An evaluation from before this was kept says what it always said: its report may be signed.
+  if (measured === null && judgedOn === undefined) return text;
+  return `${text}${/[.!?]$/.test(resultNl.trimEnd()) ? "" : "."} ${comparedWithMeasurementNl(measured, judgedOn ?? null)}`;
+}
 
 /** The problems of a file `validatie/versies/<version>.json`; empty when it can be shown. */
 export function versionAccuracyProblems(value: unknown, version: string): string[] {
@@ -626,6 +643,15 @@ export function versionAccuracyProblems(value: unknown, version: string): string
   if (typeof entry.measuredAt !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(entry.measuredAt)) problems.push("measuredAt must be a date as YYYY-MM-DD");
   for (const key of ["againstNl", "resultNl"]) if (typeof entry[key] !== "string" || (entry[key] as string).trim().length < 10) problems.push(`${key} must say it in a sentence`);
   return problems;
+}
+
+/**
+ * What a measurement has to say about what it ran on before a version can be released with it. The files of
+ * earlier versions do not say it, and `evaluate` can still meet one: the report then says that it is unknown.
+ */
+export function measuredWithProblems(value: unknown): string[] {
+  const entry = (value !== null && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  return ["agent", "model"].filter((key) => typeof entry[key] !== "string" || (entry[key] as string).trim() === "").map((key) => `${key} must say what was measured with, as in the backlog of the measurement`);
 }
 
 export interface AiGenerated {

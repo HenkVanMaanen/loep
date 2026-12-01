@@ -1666,8 +1666,36 @@ test("the report always says how accurate this version of loep is: measured as a
   // evaluate reads the file of its own version; without one there is no measurement, and a wrong file stops it.
   const versions = mkdtempSync(join(tmpdir(), "versies-"));
   assert.equal(readVersionAccuracy("0.0.1", versions), null);
-  writeFileSync(join(versions, "0.0.1.json"), JSON.stringify(measured.versionAccuracy));
-  assert.deepEqual(readVersionAccuracy("0.0.1", versions), measured.versionAccuracy);
+  // The files of earlier versions do not say what they ran on. Half of it counts as nothing.
+  for (const half of [{}, { agent: "opencode" }, { model: "vlam/een-model" }, { agent: " ", model: "vlam/een-model" }]) {
+    writeFileSync(join(versions, "0.0.1.json"), JSON.stringify({ ...measured.versionAccuracy, ...half }));
+    assert.deepEqual(readVersionAccuracy("0.0.1", versions), measured.versionAccuracy);
+  }
+  const onVlam = { ...measured.versionAccuracy, agent: "opencode", model: "vlam/een-model" };
+  writeFileSync(join(versions, "0.0.1.json"), JSON.stringify(onVlam));
+  assert.deepEqual(readVersionAccuracy("0.0.1", versions), onVlam);
+
+  // The report says whether the walks and verdicts were made with the same combination.
+  const same = { agent: "opencode", model: "vlam/een-model" };
+  const other = { agent: "claude", model: "opus" };
+  const block = (judgedOn: { agent: string; model: string }[] | null | undefined): string =>
+    renderMarkdown({ ...exampleEvaluation(), versionAccuracy: onVlam, ...(judgedOn === undefined ? {} : { judgedOn }) }).split("### Nauwkeurigheid van deze versie")[1]!.split("\n#")[0]!;
+  for (const judgedOn of [[same], [other], [same, other], null, undefined]) assert.match(block(judgedOn), /gemeten op 18 oktober 2026 met opencode en het model vlam\/een-model, tegen/);
+  assert.match(block([same]), /loep gebruikte voor de rondgangen en oordelen van dit onderzoek dezelfde agent en dezelfde modelnaam als bij de meting\. Of de aanbieder intussen een ander model achter die naam heeft gezet, kan loep niet nagaan\./);
+  assert.match(block([other]), /van dit onderzoek een andere combinatie dan bij de meting: claude en het model opus\. De meting zegt daarom niet hoe nauwkeurig/);
+  assert.match(block([same, other]), /van dit onderzoek ook een andere combinatie dan bij de meting: claude en het model opus\. De meting zegt daarom niet/);
+  assert.match(block([same, other, { agent: "claude", model: "sonnet" }]), /ook andere combinaties dan bij de meting: claude en het model opus; claude en het model sonnet\./);
+  for (const unknown of [null, undefined, []]) {
+    assert.match(block(unknown), /niet volledig vastgelegd/);
+    assert.doesNotMatch(block(unknown), /dezelfde agent/);
+  }
+  // A new evaluation with the file of an older measurement says that it is unknown; an older one keeps its text.
+  const older = (judgedOn: { judgedOn?: { agent: string; model: string }[] | null }): string => renderMarkdown({ ...measured, ...judgedOn }).split("### Nauwkeurigheid van deze versie")[1]!.split("\n#")[0]!;
+  for (const judgedOn of [[same], null]) assert.match(older({ judgedOn }), /Bij deze meting is niet vastgelegd met welke agent en welk model/);
+  assert.doesNotMatch(older({}), /agent|modelnaam/);
+  // The result of a measurement does not run into the next sentence.
+  const noStop = renderMarkdown({ ...exampleEvaluation(), versionAccuracy: { ...onVlam, resultNl: "Alle gebreken gevonden" }, judgedOn: [same] });
+  assert.match(noStop, /Alle gebreken gevonden\. loep gebruikte/);
   writeFileSync(join(versions, "0.0.2.json"), JSON.stringify({ ...measured.versionAccuracy, measuredAt: "oktober" }));
   assert.throws(() => readVersionAccuracy("0.0.2", versions), /version must be "0\.0\.2".*measuredAt must be a date/);
 

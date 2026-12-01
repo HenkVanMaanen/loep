@@ -6,11 +6,12 @@ import { findingCutout, type CutoutContext } from "../lib/cutout.ts";
 import { join } from "node:path";
 import { approvedReads, frameStanding, type AcceptedGapDecider } from "../lib/sitemodel.ts";
 import { readJson, sha256File } from "../lib/canonical.ts";
-import { aiGeneratedMark, allCriteriaSorted, carryFindingIds, ESTABLISHED_BY_NL, evaluationHash, idsAcrossVersionsNl, knownCommit, OUTCOME_LABEL, markVendor, openCriteria, resolveCriterion, summarise, versionAccuracyProblems, type BrowserUse, type CriterionResult, type Evaluation, type PointAnswer, type RoundVerdicts, type VersionAccuracy } from "../lib/evaluation.ts";
+import { aiGeneratedMark, allCriteriaSorted, carryFindingIds, ESTABLISHED_BY_NL, evaluationHash, idsAcrossVersionsNl, knownCommit, measuredWithProblems, OUTCOME_LABEL, markVendor, openCriteria, resolveCriterion, summarise, versionAccuracyProblems, type BrowserUse, type CriterionResult, type Evaluation, type PointAnswer, type RoundVerdicts, type VersionAccuracy } from "../lib/evaluation.ts";
 import { matchFindings, sideOf } from "../lib/difference.ts";
 import { keyCheckDeviates, keyCheckFor, keyCheckLinesNl } from "../lib/keycheck.ts";
 import { documentScopeNl, evaluationDocuments, omittedByPageLimit, siteDocuments } from "../lib/documents.ts";
 import { excludedPathNl, loginServicesLinked, pagesInScopeNl, siteOrigins, thirdPartiesOutOfScopeNl } from "../lib/origins.ts";
+import { readJudgedOn } from "../lib/judged-on.ts";
 import { type Manifest, stepStart, sweepToolchain, writeManifest } from "../lib/manifest.ts";
 import { agentPhaseTimings } from "../lib/timing.ts";
 import { sessionWatchAnswers } from "../lib/timelimits.ts";
@@ -60,8 +61,9 @@ export function readVersionAccuracy(version: string, dir = VERSIONS_DIR): Versio
   const value = JSON.parse(readFileSync(path, "utf8")) as unknown;
   const problems = versionAccuracyProblems(value, version);
   if (problems.length > 0) throw new Error(`${path}: ${problems.join("; ")}`);
-  const { measuredAt, againstNl, resultNl } = value as VersionAccuracy;
-  return { version, measuredAt, againstNl, resultNl };
+  const { measuredAt, againstNl, resultNl, agent, model } = value as VersionAccuracy;
+  // Both or nothing: half of it says nothing about what was measured.
+  return { version, measuredAt, againstNl, resultNl, ...(measuredWithProblems(value).length === 0 ? { agent: agent!.trim(), model: model!.trim() } : {}) };
 }
 
 /** Short uppercase prefix for finding identifiers, derived from the site name. */
@@ -354,6 +356,7 @@ export async function evaluate(options: EvaluateOptions): Promise<Evaluation> {
     ...(instruments.length > 0 ? { instruments } : {}),
     aiGenerated: aiGeneratedMark({ model: options.model, models: agentModels }, criteria),
     versionAccuracy: readVersionAccuracy(manifest.toolbox.version),
+    judgedOn: readJudgedOn(options.run),
     judgment: { model: options.model, ...(agentModels.length > 0 ? { models: agentModels } : {}), ...(extensions.length > 0 ? { extensions } : {}), rounds: ["rondgang per paginatype", "beoordeling met instrumenten", "verificatie en eindoordeel", ...(criteria.some((criterion) => criterion.rounds.finish !== undefined) ? ["afmaakronde voor wat het onderzoek zelf open liet"] : []), ...(answered ? ["antwoorden van een persoon op open punten"] : [])], promptTemplates: templates },
     criteria,
     summary: summarise(criteria),
