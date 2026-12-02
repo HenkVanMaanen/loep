@@ -192,6 +192,49 @@ test("the hover probe measures the boundary and the drawing of a control while i
   await page.context().close();
 });
 
+test("a slider the browser draws gets no ratio of its own in the sweep or under the pointer, and is a row of its own in the dossier (#804)", async () => {
+  const page = await open("/sliders.html");
+  const sliders = ["#volume", "#middle", "#flush", "#gradient", "#hairline", "#under", "#ringed", "#mid-border", "#ramp", "#veiled"];
+  const atRest = (await pageContrast(page)).controls;
+  for (const id of sliders) {
+    const measured = atRest.find((control) => control.where === id)!;
+    assert.deepEqual([measured.outcome, measured.outside, measured.edgeRatio, measured.fillRatio], ["cantTell", null, null, null], `${id}: ${JSON.stringify(measured)}`);
+    assert.match((measured as { reason?: string }).reason ?? "", /contrast <ref> --between/, id);
+  }
+  // A slider the page draws, and a field, are measured as before.
+  // A slider the page draws, also one with a range input clipped away in its thumb, and a field, are measured as before.
+  for (const id of ["#drawn", "#field", "#clipped"]) assert.equal((atRest.find((control) => control.where === id) as { reason?: string }).reason, undefined, id);
+  assert.equal(atRest.find((control) => control.where === "#clipped")!.outcome, "duidelijk");
+  assert.equal(atRest.find((control) => control.where === "#field")!.outcome, "duidelijk");
+
+  const targets = await call<Described[]>(page, "hoverTargets");
+  const nonText: NonNullable<States["hoverNonText"]> = [];
+  const outDir = await mkdtemp(join(tmpdir(), "loep-slider-"));
+  for (const id of ["#volume", "#middle"]) await probeHoverTarget(page, targets.find((entry) => entry.path.join() === id)!, { label: "P1", outDir, screenshot: (trigger) => `${trigger}.png`, nonText });
+  assert.deepEqual(nonText.map((row) => [row.where, row.boundary!.outcome, row.boundary!.fillRatio]), [["#volume", "cantTell", null], ["#middle", "cantTell", null]]);
+
+  // Two pages and a state with the same sliders: never one row for different sliders, nor one for a slider on more pages or in a state.
+  const second = { ...nonText[0]!, page: "P2" };
+  const inState = { ...nonText[0]!, state: "menu-open" };
+  const run = {
+    pages: ["P1", "P2"].map((label) => ({ label, item: { slug: label.toLowerCase() }, tabwalk: { stops: [] }, tabwalkDark: null })),
+    contrast: ["p1", "p2"].map((slug) => ({ url: "x", slug, scheme: "light", measurements: [], controls: atRest, graphics: [] })),
+    states: { hoverNonText: [...nonText, second, inState] },
+  } as unknown as RunData;
+  type Row = { where: string; outcome: string; occurrences: number; reason?: string; on?: string; part?: string };
+  const dossier = uiContrast(run, "1.4.11") as { controls: { candidates: Row[] }; pointedAt: { cantTell: Row[] } };
+  const rows = dossier.controls.candidates.filter((row) => row.reason?.includes("--between"));
+  assert.equal(rows.length, sliders.length * 2, "every slider on every page");
+  assert.ok(rows.every((row) => row.occurrences === 1));
+  assert.deepEqual(dossier.pointedAt.cantTell.map((row) => [row.where, row.on, row.part, Boolean(row.reason?.includes("--between"))]), [
+    ["#middle", "P1", "schuifregelaar", true],
+    ["#volume", "P1", "schuifregelaar", true],
+    ["#volume", "P2", "schuifregelaar", true],
+    ["#volume", "menu-open op P1", "schuifregelaar", true],
+  ]);
+  await page.context().close();
+});
+
 test("the wider text spacing can be in force from the moment a document loads, before anything is opened", async () => {
   const context = await newContext(browser);
   await spacingFromLoad(context);

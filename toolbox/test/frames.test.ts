@@ -384,6 +384,23 @@ test("an instrument that takes a page measures inside a frame when it is given t
   }
 });
 
+test("contrast --between measures two points inside a frame of another origin, and refuses where the page lies over the frame (#804)", async () => {
+  await loep("open", ["/slider-frame.html"]);
+  const one = async (selector: string): Promise<number> => Number(((await loep("find", [`css:${selector}`])).found as string[])[0]!.split(" ")[0]);
+  const volume = await one("#volume");
+  const width = (observation((await loep("crop", [volume])).id).result as { box: { width: number } }).box.width;
+  // The thumb against the black around it, as on the page itself.
+  const thumb = 16 + 8 + (width - 16) * 0.8;
+  const measured = await loep("contrast", [volume], { between: `${thumb},24,${thumb},13` });
+  assert.deepEqual([measured.colours, measured.ratio], ["#0075ff en #000000", 4.9]);
+  assert.deepEqual(observation(measured.id).target?.path, ["#other", "#volume"]);
+  // Lower in the frame a bar of the page lies over it: that is not what the frame shows there.
+  const middle = await one("#middle");
+  const covered = await loep("contrast", [middle], { between: `${thumb},24,${thumb},13` });
+  assert.equal(covered.ratio, undefined);
+  assert.match(covered.notMeasured as string, /ligt .* iets van de pagina eromheen: div#bar/);
+});
+
 const FRAME_READS: [string, (view: Page) => Promise<unknown>][] = [
   ["a read in loep's own world", (view) => call(view, "boundaryTargets")],
   ["a session on the frame that is detached", async (view) => (await view.context().newCDPSession(view)).detach()],

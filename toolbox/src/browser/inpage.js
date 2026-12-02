@@ -2266,7 +2266,9 @@
       .filter((element) => shownAs(element) !== null && !member(element, "disabled"))
       .map((element) => {
         const drawn = drawnBy(element) ?? shownAs(element);
-        return drawn !== element ? { ...describe(element), box: box(drawn), drawnBy: path(drawn) } : describe(element);
+        if (drawn !== element) return { ...describe(element), box: box(drawn), drawnBy: path(drawn) };
+        // A slider the browser draws is recognised by its thumb, which a line across its box does not find (#804). Clipped away, the page draws it.
+        return element.matches("input[type=range]") && !visuallyHidden(element) ? { ...describe(element), slider: true } : describe(element);
       });
   }
 
