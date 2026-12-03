@@ -207,13 +207,17 @@ const AUDIT_USAGE = `loep audit <stap> [options]
                                          hash of its own; a changed decision keeps the earlier one. The report names the function.
                                          Confirmed at an interactive terminal, or --recorded-via gesprek (see below)
   purpose --run <run> [verbeteren|verantwoorden]
-  writes --run <run> --max-writes <n> [--origin <origin>]
-                                         Raise the budget for sending. Confirmed at an interactive terminal, or --recorded-via gesprek (see below).
-                                         In a run with a budget per origin, --origin says which one
                                          What the investigation is for. Verbeteren (the default): a team wants to know what
                                          to fix, and the report is not signed. Verantwoorden: the report backs a statement,
                                          says what is still missing for status B, and is signed. Choose or change it at the
                                          end of a run, then run evaluate, render and seal again. Without a value: say it
+  writes --run <run> --max-writes <n> [--origin <origin>]
+                                         Raise the budget for sending. Confirmed at an interactive terminal, or --recorded-via gesprek (see below).
+                                         In a run with a budget per origin, --origin says which one
+  writes --run <run> --add-origin <origin>... --declared-by "<name>, <role>" [--origin <origin>]
+                                         Add origins to the declared test environment of the run, with a declaration of their own.
+                                         Only a person at an interactive terminal, who types each added origin back; never in a
+                                         conversation. The added origins share the budget of the declaration
   mail wait|links|register|cleanup|status --run <run>   The fixed flow around a mailbox; loep audit mail --help
   secrets --run <run>                    What a run knows about its secrets, per source, and what happened around them: never a value
   seal --run <run>                       Record the hash of every file in the run; what is signed afterwards is this seal.
@@ -395,6 +399,7 @@ const OPTIONS = {
   "test-environment": { type: "string", multiple: true },
   "declared-by": { type: "string" },
   "max-writes": { type: "string" },
+  "add-origin": { type: "string", multiple: true },
   origin: { type: "string" },
   mailbox: { type: "string" },
   "mail-link-origin": { type: "string", multiple: true },
@@ -545,10 +550,15 @@ async function main(): Promise<void> {
     }
   }
   // A run that was given a test environment at inventory may write there; every other run holds all writes back.
-  const { confirmDeclaration, decideWrites, DEFAULT_WRITE_SPACING_SECONDS, grantOriginsOf, grantsOf, LOCAL_TEST_ENVIRONMENT_NL, recordWrites, setRunWrites, raiseWrites, spacingNl, writeAccess, writesForRun } = await import("./lib/writes.ts");
-  if (command !== "inventory" && (values["allow-writes"] || values["test-environment"] !== undefined || values["declared-by"] !== undefined || (values["max-writes"] !== undefined && command !== "writes"))) {
-    throw new Error("--allow-writes, --test-environment, --declared-by en --max-writes horen bij inventory: daar wordt voor de hele run vastgelegd of er verstuurd mag worden, en hoe vaak");
+  const { confirmDeclaration, decideWrites, DEFAULT_WRITE_SPACING_SECONDS, extendDeclaration, grantOriginsOf, grantsOf, LOCAL_TEST_ENVIRONMENT_NL, recordWrites, setRunWrites, raiseWrites, spacingNl, writeAccess, writesForRun } = await import("./lib/writes.ts");
+  // `writes --add-origin` extends a declaration, so it takes --declared-by too.
+  const extending = command === "writes" && values["add-origin"] !== undefined;
+  if (command !== "inventory" && (values["allow-writes"] || values["test-environment"] !== undefined || (values["declared-by"] !== undefined && !extending) || (values["max-writes"] !== undefined && command !== "writes"))) {
+    throw new Error("--allow-writes, --test-environment, --declared-by en --max-writes horen bij inventory: daar wordt voor de hele run vastgelegd of er verstuurd mag worden, en hoe vaak. Alleen een verklaring uitbreiden kan later: writes --run <run> --add-origin <origin> --declared-by \"<naam>, <functie>\"");
   }
+  if (command !== "writes" && values["add-origin"] !== undefined) throw new Error("--add-origin hoort bij writes: het voegt een origin toe aan de verklaarde testomgeving van een run");
+  if (extending && values["max-writes"] !== undefined) throw new Error("--add-origin en --max-writes gaan apart: eerst de origin erbij, dan in een tweede commando het budget omhoog");
+  if (extending && (values["recorded-via"] !== undefined || values.confirmation !== undefined || values.summary !== undefined)) throw new Error(`een verklaring uitbreiden legt de assistent nooit vast, ook niet na een bevestiging in het gesprek. ${(await import("./lib/recorded.ts")).HUMAN_AT_TERMINAL_NL}`);
   if (command !== "writes" && values.origin !== undefined) throw new Error("--origin hoort bij writes: het zegt welk budget omhoog gaat in een run met een budget per origin");
   // How a statement of a person came about is recorded with it. An answer and a decision may be recorded by the agent in the
   // conversation; a signature and the declaration for sending only by a person at an interactive terminal.
@@ -872,7 +882,27 @@ async function main(): Promise<void> {
       return;
     }
     case "writes": {
-      if (!values.run || !values["max-writes"]) throw new Error("writes needs --run <run> and --max-writes <n>");
+      if (values.run && extending) {
+        const { refuseUnderSeal } = await import("./lib/seal.ts");
+        refuseUnderSeal(`${values.run}/manifest.json`);
+        const extended = await extendDeclaration(values.run, values["add-origin"]!, values["declared-by"], undefined, values.origin);
+        const extension = extended.extended!.at(-1)!;
+        const grant = grantsOf(extended).find((candidate) => candidate.origin === extension.grant)!;
+        process.stdout.write(`versturen toegestaan naar ${grantOriginsOf(grant).join(" en ")}: ${extension.origins.join(" en ")} erbij, verklaard door ${extension.declaredBy.name} (${extension.declaredBy.role})\n`);
+        process.stdout.write(`budget voor versturen: ten hoogste ${grant.maxWrites} verzendingen naar die origins samen voor de hele run; de nieuwe origin${extension.origins.length > 1 ? "s krijgen" : " krijgt"} geen eigen budget\n`);
+        process.stdout.write(`let op: de naam staat in manifest.json van deze run; het rapport en de verklaring noemen alleen de functie (${extension.declaredBy.role}). Wie de map van de run deelt of publiceert, deelt ook de naam.\n`);
+        const { sessionProcessRunning } = await import("./session/client.ts");
+        if (await sessionProcessRunning(values.run)) {
+          // The session process fixed where it may send when it started; the values of a login it looks up again for every new browser context.
+          const { loginForRun } = await import("./lib/login.ts");
+          const login = loginForRun(values.run);
+          const loginNow = login !== null && grantOriginsOf(grant).includes(login.origin) ? ` Waarden uit de inlog kunnen wel nu al naar ${extension.origins.join(" en ")} gaan, in elke pagina die het sessieproces hierna opent.` : "";
+          process.stdout.write(`let op: er loopt een sessieproces voor deze run. Het legde bij zijn start vast waarheen het mag versturen, dus versturen naar ${extension.origins.join(" en ")} wacht tot het opnieuw start: tot dan houdt het die verzoeken tegen.${loginNow} Stop de sessies (session stop --run ${values.run}) en start ze opnieuw. Elk ander commando leest de nieuwe origin vanzelf\n`);
+        }
+        else process.stdout.write("elk commando en elke sessie die hierna start, mag naar de nieuwe origin versturen\n");
+        return;
+      }
+      if (!values.run || !values["max-writes"]) throw new Error("writes needs --run <run> and --max-writes <n>, or --add-origin <origin> and --declared-by");
       const { refuseUnderSeal } = await import("./lib/seal.ts");
       refuseUnderSeal(`${values.run}/manifest.json`);
       const raised = await raiseWrites(values.run, values["max-writes"], recording, undefined, values.origin);
