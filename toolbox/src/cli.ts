@@ -41,6 +41,13 @@ const AUDIT_USAGE = `loep audit <stap> [options]
   login --run <run> --from <file>        Take a session file that was made on another machine (login --url <page> --out <file>)
   login --run <run> --idle               A second login, with the same test account if you like, for the watch on the session
                                          (2.2.1): kept in idle-session.json, used by that watch alone
+  check-login --run <run> [--url <page>]... [--json] [--details]
+                                         The dry run of a login, after login and before inventory: opens the landing page
+                                         and a few pages as the run does, with everything that could change something held
+                                         back, and says in one list what would go wrong (a session that falls back, an API
+                                         host that is not declared, a value of the login that does not arrive, calls that
+                                         would take the budget for sending). Exit 1 when something blocks the
+                                         inventory (also a run without a login), 2 when the dry run itself failed
   watch-session --run <run> [--gaps 5,10,20,40,80] [--max-hours 8]
                                          The watch on the session of a run with a login. collect starts it in the background
                                          and evaluate stops it; a second start on the same run leaves the running one alone
@@ -420,6 +427,7 @@ const OPTIONS = {
   "explore-minutes": { type: "string" },
   groups: { type: "boolean", default: false },
   json: { type: "boolean", default: false },
+  details: { type: "boolean", default: false },
   finding: { type: "string" },
   at: { type: "string" },
   rechecks: { type: "boolean", default: false },
@@ -634,6 +642,31 @@ async function main(): Promise<void> {
     case "login": {
       const { login } = await import("./commands/login.ts");
       await login({ run: values.run, url: values.url, role: values.role, out: values.out, from: values.from, idle: values.idle });
+      return;
+    }
+    case "check-login": {
+      // 1 means something blocks the inventory; 2 that the dry run itself did not run, so nothing is known.
+      if (!values.run) {
+        process.stderr.write("loep: check-login vraagt --run <run>\n");
+        process.exitCode = 2;
+        return;
+      }
+      const { checkLogin, checkLoginNl, errorWithoutAddressNl, NoLoginError } = await import("./commands/check-login.ts");
+      // --url may be given more than once; the option itself keeps only the last.
+      const urls = argv.flatMap((arg, index) => (arg === "--url" ? [argv[index + 1] ?? ""] : arg.startsWith("--url=") ? [arg.slice(6)] : [])).filter((url) => url !== "" && !url.startsWith("-"));
+      try {
+        const result = await checkLogin({ run: values.run, urls });
+        process.stdout.write(values.json ? `${JSON.stringify(result, null, 2)}\n` : checkLoginNl(result, values.details));
+        process.exitCode = result.ok ? 0 : 1;
+      } catch (error) {
+        if (error instanceof NoLoginError) {
+          process.stderr.write(`loep: ${error.message}\n`);
+          process.exitCode = 1;
+        } else {
+          process.stderr.write(`loep: de proef van de inlog liep vast: ${errorWithoutAddressNl(error)}\n`);
+          process.exitCode = 2;
+        }
+      }
       return;
     }
     case "watch-session": {

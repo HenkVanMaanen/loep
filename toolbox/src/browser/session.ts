@@ -2,12 +2,12 @@ import { fileURLToPath } from "node:url";
 import { chromium, type APIResponse, type Browser, type BrowserContext, type Page, type Request, type Response, type Route } from "playwright";
 import type { Crowd } from "../lib/atonce.ts";
 import { CLOUDFLARE_HEADER, isChallenge } from "../lib/challenge.ts";
-import { confirmLoginOn, LoginExpired, logsOut, registerSessionSecrets, runLoginMark, runLoginState, runOfLogin, sessionWithAliases, throwIfLoginExpired, watchLogin } from "../lib/login.ts";
+import { confirmLoginOn, LoginExpired, loginForRun, logsOut, registerSessionSecrets, runLoginMark, runLoginState, runOfLogin, sessionWithAliases, throwIfLoginExpired, watchLogin } from "../lib/login.ts";
 import { environmentReadFor, inTestEnvironment, type EnvironmentRead, type TestEnvironment } from "../lib/environment-reads.ts";
 import { addressOf, fixedReadFor, noteFixedRead, noteRefusedRead, readDecision, readRuleFor, runReads, type ReadRequest } from "../lib/reads.ts";
 import { claimInTurn, claimLink, isThisMachine, isWriteOrigin, runWrites, SocketFrames, type PassedWrite, type SendDeadline, type WriteAccess } from "../lib/writes.ts";
 import { LONGEST_FAILURE_PAUSE_SECONDS, LONGEST_RETRY_AFTER_SECONDS, OriginBlocked, REFUSAL_STATUSES, runBlockade } from "../session/blockade.ts";
-import { excludedPageNl, MESSAGE_VALUES, noteRefusedByBlockade, onSite, runScope, secretLeavesRunNl } from "../session/safety.ts";
+import { excludedPageNl, loginScopeOf, siteHostsOfRun, MESSAGE_VALUES, noteRefusedByBlockade, onSite, runScope, secretLeavesRunNl } from "../session/safety.ts";
 import { answerRefusalNl, httpRecordings, httpReplayNl, httpSendOf, keptHeaders, playRecording, socketRecordings, type HttpRecordings, type PassedReplay, type Recorder } from "../lib/recordings.ts";
 import { shieldForRun, type Shield } from "../lib/secrets.ts";
 import { readableFrame } from "./call.ts";
@@ -283,6 +283,7 @@ const keepsSecrets = (context: BrowserContext, scope: { hosts: string[]; siteHos
 /** In the sweep, a request to a host outside the run that carries a secret of the run, or an authorization header, does not go (see `secretLeavesRunNl`): whether it was refused. */
 async function refuseLeaving(route: Route, context: BrowserContext, scope: { hosts: string[]; runDir?: string | undefined }): Promise<boolean> {
   if (!(await secretLeavesRunNl(context, scope, route.request()))) return false;
+  markRefused(route.request());
   await (route.request().isNavigationRequest() ? route.fulfill({ status: 204, body: "" }) : route.abort("blockedbyclient")).catch(() => undefined);
   return true;
 }
@@ -510,6 +511,9 @@ export async function withWritesHeld<T>(context: BrowserContext, work: (held: ()
   }
 }
 
+/** The origin of the login of the run this process works for, when it is `runDir`: the manifest has it only once a person logged in through loep. */
+const runLoginMarkOf = (runDir: string): string | null => (runOfLogin() === runDir ? (runLoginMark()?.origin ?? null) : null);
+
 /** Per context: the test environment of the run, for the read rules of loep there (see `environmentReadFor`). */
 const testEnvironments = new WeakMap<BrowserContext, TestEnvironment>();
 
@@ -518,6 +522,9 @@ export function setTestEnvironment(context: BrowserContext, environment: TestEnv
   if (environment && environment.origins.length > 0) testEnvironments.set(context, environment);
   else testEnvironments.delete(context);
 }
+
+/** The test environment a context reads with, or null: for the dry run of the login, which says whether the check of the login has it. */
+export const testEnvironmentOf = (context: BrowserContext): TestEnvironment | null => testEnvironments.get(context) ?? null;
 
 /** The read rule of loep for the test environment of this context that covers a request, or null; never for a navigation. */
 export function environmentReadOf(context: BrowserContext, request: Request): EnvironmentRead | null {
@@ -627,7 +634,11 @@ export async function newContext(browser: Browser, options: ContextOptions = {},
   setTestEnvironment(context, environment ? { origins: environment.origins, loggedIn: login !== undefined } : null);
   const reads = options.reads ?? runReads();
   // In a command of the sweep, the scope of the run as a session has it: a secret of the run stays off a host outside it, as in a session.
-  const scope = runScope();
+  // A context with the login of a run outside the sweep (the inventory, the check of the login) keeps it off every host but the site too.
+  const scope = runScope() ?? (login !== undefined && runDir !== undefined ? loginScopeOf(runDir, loginForRun(runDir)?.origin ?? runLoginMarkOf(runDir)) : null);
+  // A fixed read without a scope (a run without a login): the hosts of the site are still the site, its own request does not leave. Read once, as the context opens.
+  const fixedHosts = scope === null ? siteHostsOfRun(runDir) : [];
+  const fixedScope = scope ?? { hosts: fixedHosts, siteHosts: fixedHosts, runDir };
   // An evaluation must never change the site under test: only safe requests pass. The
   // exceptions are the origin of a test environment that the run was given at inventory, and
   // the read requests of a checked site model: a question to a search service, by method, origin and path.
@@ -643,6 +654,8 @@ export async function newContext(browser: Browser, options: ContextOptions = {},
   await context.route("**/*", async (route) => {
     const method = route.request().method();
     const refuse = (): Promise<void> => {
+      // Also a GET: its "no content" is no answer of the site (see `wasRefused`).
+      markRefused(route.request());
       countRefusal(guard, route.request());
       return route.request().isNavigationRequest() ? route.fulfill({ status: 204, body: "" }) : route.abort("blockedbyclient");
     };
@@ -677,8 +690,8 @@ export async function newContext(browser: Browser, options: ContextOptions = {},
     const fixed = route.request().isNavigationRequest() ? null : fixedReadFor(method, route.request().url(), route.request().headers());
     // What passed is noted for the report, which names every fixed rule that let something through.
     if (fixed) {
-      const fixedScope = scope ?? { hosts: [], runDir: writes?.runDir };
-      return refuseLeaving(route, context, fixedScope).then((refused) => {
+      const onTheSite = onSite(fixedScope, route.request().url());
+      return (onTheSite ? Promise.resolve(false) : refuseLeaving(route, context, fixedScope)).then((refused) => {
         if (refused) return undefined;
         noteFixedRead({ method, address: addressOf(route.request().url()), rule: fixed.id });
         // A repeat or a step on is asked again, as the read itself was: it carries the headers, and a repeat the body, of the read.
@@ -687,6 +700,8 @@ export async function newContext(browser: Browser, options: ContextOptions = {},
     }
     // A read request passes only when a rule covers it and its body is a question to the service of that rule; a covered request with another body is noted.
     const read = readDecision(reads, method, route.request().url(), route.request().headers(), bodyOf(route.request()));
+    // A search service off the site gets no secret of the run either.
+    if (read?.pass && scope && !onSite(scope, route.request().url()) && (await refuseLeaving(route, context, scope))) return undefined;
     if (read?.pass) return passOn(route, context, (target) => readRuleFor(reads, method, target)?.service === read.rule.service).then(() => undefined);
     if (read) noteRefusedRead({ method, address: addressOf(route.request().url()), rule: read.rule.id, reasonNl: read.reasonNl });
     // An aborted navigation replaces the page with an error page. "No content" leaves the page as it was.
@@ -945,6 +960,13 @@ export async function retryOnce<T>(what: string, work: () => Promise<T>, crowd?:
 export const firstLineOf = (error: unknown): string => ((error as Error)?.message ?? String(error)).split("\n")[0]!;
 
 /**
+ * The context in which loep checks whether the login of the run still holds: the session, the boundary and the read rules
+ * of the test environment as in every context of the run, and nothing that could change something. The dry run of the login
+ * (`check-login`) opens its pages in this same context, so what it finds is what this check meets.
+ */
+export const loginCheckContext = (browser: Browser, guard?: WriteGuard): Promise<BrowserContext> => newContext(browser, { writes: null }, guard);
+
+/**
  * In a run with a login: open the page that only shows with a session and stop with a
  * `LoginExpired` when it is the login screen. A command of the sweep asks this before and
  * after its work, so that a session that ran out on pages anybody may see is noticed too.
@@ -953,7 +975,7 @@ export async function confirmLogin(browser: Browser): Promise<void> {
   const mark = runLoginMark();
   if (!mark) return;
   throwIfLoginExpired();
-  const context = await newContext(browser, { writes: null });
+  const context = await loginCheckContext(browser);
   try {
     await confirmLoginOn(await context.newPage(), mark);
   } finally {

@@ -10,7 +10,7 @@ import { mailboxForRun, ownRegistration, readMailboxState } from "../lib/mailbox
 import { maskFile, shieldForRun } from "../lib/secrets.ts";
 import { isChallenge } from "../lib/challenge.ts";
 import { excludedBy, notFoundProbes, privateFromPublicSite, scopeHost, scopeHostOf, scopePrefix, siteOrigins, WEB_SCHEMES } from "../lib/origins.ts";
-import { declaredWithLogin, IDLE_SESSION_FILE, LOGIN_SESSION_FILE, loginCookieHeader, logsOut } from "../lib/login.ts";
+import { declaredWithLogin, IDLE_SESSION_FILE, LOGIN_SESSION_FILE, loginCookieHeader, logsOut, siteOriginsOfRun } from "../lib/login.ts";
 import { fixedReadFor, onReadOrigin, pathOf, readDecision, readRuleFor, type ReadRequest } from "../lib/reads.ts";
 import { searchServicesOf, type SearchServiceId } from "../lib/searchbody.ts";
 import { SEARCH_FALLBACK, SEARCH_NONE } from "../lib/searchterm.ts";
@@ -121,6 +121,23 @@ export function setRunScope(runDir: string | null): void {
 
 export const runScope = (): Pick<Scope, "hosts" | "siteHosts" | "runDir" | "excludedPaths" | "notFoundProbes"> | null => sweepScope;
 
+/** The hosts of the site of a run as a scope names them. */
+export function siteHostsOfRun(runDir: string | undefined, also: readonly string[] = []): string[] {
+  if (runDir === undefined) return [];
+  return [...new Set([...siteOriginsOfRun(runDir), ...also].map((origin) => scopeHost(new URL(origin))))];
+}
+
+/**
+ * The scope of a run with a login where the sweep has none: the inventory, the check whether the login holds and the
+ * dry run of the login. The site of the inventory (or as a command announced it before) and the site of the login are the
+ * scope: a secret of the run, an authorization header or a token stays off every other host, whatever the method, as in the sweep.
+ */
+export function loginScopeOf(runDir: string, loginOrigin: string | null): Pick<Scope, "hosts" | "siteHosts" | "runDir" | "excludedPaths" | "notFoundProbes"> | null {
+  const hosts = siteHostsOfRun(runDir, loginOrigin ? [loginOrigin] : []);
+  if (hosts.length === 0) return null;
+  return { hosts, siteHosts: hosts, runDir };
+}
+
 const AUTHORIZATION_OUTSIDE_NL = "het verzoek naar een host buiten de run droeg een authorization-header, zoals een inlogtoken; zoiets gaat nooit naar een andere partij";
 const SECRET_OUTSIDE_NL = "het adres, een header, de body of een cookie van het verzoek naar een host buiten de run bevatte een geheim van de run, zoals een inlogtoken of een cookie van de site; zoiets gaat nooit naar een andere partij";
 const TOKEN_OUTSIDE_NL = "in deze run is ingelogd, en het verzoek naar een host buiten de run droeg iets wat een inlogtoken kan zijn (een JWT, of een header met een naam als token of session); zoiets gaat nooit naar een andere partij";
@@ -129,9 +146,9 @@ const TOKEN_OUTSIDE_NL = "in deze run is ingelogd, en het verzoek naar een host 
  * The name of a header that holds a token of a session, as sites name it (`x-auth-token`, `x-csrftoken`, `x-session-id`).
  * Not the name of a parameter of the query: a map service asks for its tiles with `token=` too.
  */
-const TOKEN_NAME = /token|session|jwt|csrf|xsrf|(?:^|[-_])auth(?:$|[-_])/i;
+export const TOKEN_NAME = /token|session|jwt|csrf|xsrf|(?:^|[-_])auth(?:$|[-_])/i;
 /** A JSON Web Token: two parts in base64url that each start with `{"`, and a signature. */
-const JWT = /eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*/;
+export const JWT = /eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*/;
 
 /** Whether a run has a login: then the page can hold a token the site gave it after the login, which is in no register. */
 const hasLogin = (runDir: string): boolean => existsSync(join(runDir, LOGIN_SESSION_FILE)) || existsSync(join(runDir, IDLE_SESSION_FILE));

@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Page } from "playwright";
 import { gotoEnd } from "../browser/onward.ts";
 import { readJson, writeJson } from "./canonical.ts";
@@ -177,10 +177,39 @@ export function siteOriginOfRun(runDir: string): string | null {
   return existsSync(path) ? ((JSON.parse(readFileSync(path, "utf8")) as { origin?: string }).origin ?? null) : null;
 }
 
-/** Every origin a run is about, as `inventory` fixed them. */
+/** Per run: the origins of its site as commands know them before inventory.json is there, each with how many announced it. */
+const announcedSites = new Map<string, Map<string, number>>();
+
+/**
+ * Say which origins the site of a run has before its inventory is written: the inventory itself (its start address and
+ * every --also-origin, once its own checks passed) and the dry run of the login. Without this a first inventory would
+ * treat every origin of the site but that of the login as another party: no login values, every page refused. Adds to
+ * what others announced; the function it returns takes back only what this call added.
+ */
+export function announceSiteOrigins(runDir: string, origins: readonly string[]): () => void {
+  const key = resolve(runDir);
+  const counts = announcedSites.get(key) ?? new Map<string, number>();
+  announcedSites.set(key, counts);
+  const added = [...new Set(origins)];
+  for (const origin of added) counts.set(origin, (counts.get(origin) ?? 0) + 1);
+  let undone = false;
+  return () => {
+    if (undone) return;
+    undone = true;
+    for (const origin of added) {
+      const left = (counts.get(origin) ?? 1) - 1;
+      if (left > 0) counts.set(origin, left);
+      else counts.delete(origin);
+    }
+    if (counts.size === 0 && announcedSites.get(key) === counts) announcedSites.delete(key);
+  };
+}
+
+/** Every origin a run is about, as `inventory` fixed them, and as a command announced them before. */
 export function siteOriginsOfRun(runDir: string): string[] {
   const path = join(runDir, "inventory.json");
-  return existsSync(path) ? siteOrigins(JSON.parse(readFileSync(path, "utf8")) as Parameters<typeof siteOrigins>[0]) : [];
+  const fixed = existsSync(path) ? siteOrigins(JSON.parse(readFileSync(path, "utf8")) as Parameters<typeof siteOrigins>[0]) : [];
+  return [...new Set([...fixed, ...(announcedSites.get(resolve(runDir))?.keys() ?? [])])];
 }
 
 // ---- A session as a secret ----------------------------------------------------------------------------------------
