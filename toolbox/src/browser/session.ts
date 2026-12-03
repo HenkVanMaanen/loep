@@ -12,6 +12,7 @@ import { shieldForRun, type Shield } from "../lib/secrets.ts";
 import { readableFrame } from "./call.ts";
 import { refusedByBrowser, type ClipboardWrite } from "./clipboard.ts";
 import { frameAsPage } from "./frame.ts";
+import { holdsConnection, holdsFrame } from "./hold.ts";
 import { gotoEnd, ONWARD_HEADER, onwardPage, passOnwardPage, REFUSED_ANSWER } from "./onward.ts";
 import { boundaryForContext, markInsideBoundary, shieldedFetch, shieldOf } from "./boundary.ts";
 import { trackRequests, waitForQuietNetwork, type SettleNote } from "./settle.ts";
@@ -211,6 +212,20 @@ async function forward(route: Route, context: BrowserContext, mayRepeat: MayGo, 
   }
 }
 
+/**
+ * The navigations the run answered with "no content" instead of sending them: that answer looks like one of the
+ * server and is none. A probe asks per request (`wasRefused`), so a real 204 next to a refusal stays an answer.
+ */
+const refusedNavigations = new WeakSet<Request>();
+
+/** Note a navigation that the run is about to answer with "no content" instead of sending it. */
+export const markRefused = (request: Request): void => {
+  if (request.isNavigationRequest()) refusedNavigations.add(request);
+};
+
+/** Whether the run answered this request itself with "no content" because it refused it. */
+export const wasRefused = (request: Request): boolean => refusedNavigations.has(request);
+
 export type WriteOutcome =
   | { kind: "sent"; entry: PassedWrite; repeated: PassedWrite | null }
   | { kind: "replayed"; replay: PassedReplay; noteNl: string }
@@ -223,8 +238,9 @@ export type WriteOutcome =
  * browser next has to be allowed by `mayFollow`; a redirect that repeats the request (307, 308) only goes
  * to the test environment, and that repeat is noted, not counted again. `sender`: the session whose page it is.
  * `until`: a write held back only for the spacing waits for its turn until then (see `claimInTurn`); absent, it does not wait.
+ * `onRefused`: called for a refused write before the browser gets its answer, so a probe that reads a count then sees it.
  */
-export async function sendOrReplay(context: BrowserContext, route: Route, writes: WriteAccess, options: { sender?: string | undefined; mayFollow?: (url: string) => boolean; until?: SendDeadline } = {}): Promise<WriteOutcome> {
+export async function sendOrReplay(context: BrowserContext, route: Route, writes: WriteAccess, options: { sender?: string | undefined; mayFollow?: (url: string) => boolean; until?: SendDeadline; onRefused?: () => void } = {}): Promise<WriteOutcome> {
   const request = route.request();
   const method = request.method();
   const url = request.url();
@@ -241,6 +257,8 @@ export async function sendOrReplay(context: BrowserContext, route: Route, writes
   }
   const claim = await claimInTurn(writes, method, url, { sender: options.sender }, options.until ?? null);
   if (!claim.ok) {
+    options.onRefused?.();
+    markRefused(request);
     await (request.isNavigationRequest() ? route.fulfill({ status: 204, body: "" }) : route.abort("blockedbyclient")).catch(() => undefined);
     return { kind: "refused", budget: claim.budget, reasonNl: claim.reasonNl };
   }
@@ -389,7 +407,31 @@ export async function launchBrowser(): Promise<Browser> {
 export interface WriteGuard {
   active: boolean;
   blocked: number;
+  /** Socket messages of the page that went to the server, also on a socket opened before a probe watched. Absent until the first. */
+  sent?: number;
+  /**
+   * Navigations that could change something (no GET or HEAD) that the context refused, whatever the reason: past the budget,
+   * to an origin where the run may not send, to a site that refused the run. They are answered with "no content", so the
+   * browser sees no failed request and the page stays. Absent until the first.
+   */
+  refusedNavigations?: number;
 }
+
+/** Count a navigation that could change something and that the context refused: it is answered, so no probe sees it fail. */
+const countRefusal = (guard: WriteGuard | undefined, request: Request): void => {
+  if (!request.isNavigationRequest() || request.method() === "GET" || request.method() === "HEAD") return;
+  markRefused(request);
+  if (!guard) return;
+  guard.refusedNavigations = (guard.refusedNavigations ?? 0) + 1;
+};
+
+/** What a guard refused so far: socket messages and navigations that could change something. A probe tells a refused write by its growth. */
+export const refusedSoFar = (guard: WriteGuard): number => guard.blocked + (guard.refusedNavigations ?? 0);
+
+/** Count a socket message that went to the server. */
+const sentBy = (guard: WriteGuard | undefined): void => {
+  if (guard) guard.sent = (guard.sent ?? 0) + 1;
+};
 
 /** Whether the contexts of this browser are given permission to fill the clipboard. */
 export const hasClipboardPermission = (browser: Browser): boolean => browser.browserType().name() === "chromium";
@@ -448,6 +490,60 @@ const cloudflareHosts = new WeakMap<BrowserContext, Set<string>>();
 
 /** Whether a host answered through Cloudflare in this context. */
 export const answeredByCloudflare = (context: BrowserContext, host: string): boolean => cloudflareHosts.get(context)?.has(host) ?? false;
+
+/** Per context: how many holds are on (see `withWritesHeld`), and how many requests and socket frames they held back. */
+const heldWrites = new WeakMap<BrowserContext, { holds: number; held: number }>();
+
+/**
+ * Hold back every request that is no GET or HEAD, and every socket frame the page sends, in a whole context while
+ * `work` runs, whatever the run may send: for a step that never needs to write, such as closing a dialog. A held
+ * navigation is answered with "no content", so the page stays; any other request is aborted. `held` counts what was
+ * held back since the hold began. The route is registered last, so it goes before every other route of the context.
+ */
+export async function withWritesHeld<T>(context: BrowserContext, work: (held: () => number) => Promise<T>): Promise<T> {
+  const hold = await startHold(context);
+  try {
+    return await work(hold.held);
+  } finally {
+    await hold.release();
+  }
+}
+
+/** Start a hold as `withWritesHeld` does; it lasts until `release`. Holds nest: writes pass again when the last one ends. */
+async function startHold(context: BrowserContext): Promise<{ held: () => number; release: () => Promise<void> }> {
+  const state = heldWrites.get(context) ?? { holds: 0, held: 0 };
+  heldWrites.set(context, state);
+  const start = state.held;
+  const route = (entry: Route): Promise<void> => {
+    const request = entry.request();
+    if (["GET", "HEAD", "OPTIONS"].includes(request.method())) return entry.fallback();
+    state.held++;
+    markRefused(request);
+    return request.isNavigationRequest() ? entry.fulfill({ status: 204, body: "" }) : entry.abort("blockedbyclient");
+  };
+  state.holds++;
+  await context.route("**/*", route);
+  let released = false;
+  return {
+    held: () => state.held - start,
+    release: async () => {
+      if (released) return;
+      released = true;
+      state.holds--;
+      await context.unroute("**/*", route).catch(() => undefined);
+    },
+  };
+}
+
+/**
+ * Hold back every write of the context of a page until that page is closed: for the last step on a page, after
+ * which a timer of the page can still send (a request half a second after Escape). The page closes with its timers.
+ */
+export async function holdWritesUntilClosed(page: Page): Promise<void> {
+  const hold = await startHold(page.context());
+  if (page.isClosed()) return hold.release();
+  page.once("close", () => void hold.release());
+}
 
 export async function newContext(browser: Browser, options: ContextOptions = {}, guard?: WriteGuard): Promise<BrowserContext> {
   // A run with a login starts every context with the session a person left behind; any other run starts clean, as it did.
@@ -516,7 +612,10 @@ export async function newContext(browser: Browser, options: ContextOptions = {},
   };
   await context.route("**/*", async (route) => {
     const method = route.request().method();
-    const refuse = (): Promise<void> => (route.request().isNavigationRequest() ? route.fulfill({ status: 204, body: "" }) : route.abort("blockedbyclient"));
+    const refuse = (): Promise<void> => {
+      countRefusal(guard, route.request());
+      return route.request().isNavigationRequest() ? route.fulfill({ status: 204, body: "" }) : route.abort("blockedbyclient");
+    };
     // Logging out ends the session for everything that comes after: such a request never leaves, whatever its method.
     const personal = writes?.runDir !== undefined && shieldForRun(writes.runDir)?.touchesGuarded(route.request().url());
     if (logsOut(route.request().url()) && !personal) return refuse();
@@ -553,14 +652,16 @@ export async function newContext(browser: Browser, options: ContextOptions = {},
     if (read?.pass) return passOn(route, context, (target) => readRuleFor(reads, method, target)?.service === read.rule.service).then(() => undefined);
     if (read) noteRefusedRead({ method, address: addressOf(route.request().url()), rule: read.rule.id, reasonNl: read.reasonNl });
     // An aborted navigation replaces the page with an error page. "No content" leaves the page as it was.
-    if (!isWriteOrigin(writes, route.request().url())) return route.request().isNavigationRequest() ? route.fulfill({ status: 204, body: "" }) : route.abort("blockedbyclient");
+    if (!isWriteOrigin(writes, route.request().url())) return refuse();
     // The sweep shares the budget for sending with the sessions: a write past it, or too soon after the previous one, is held back. The same request as one sent before is answered from its recording.
-    return sendOrReplay(context, route, writes!).then(() => undefined);
+    return sendOrReplay(context, route, writes!, { onRefused: () => countRefusal(guard, route.request()) }).then(() => undefined);
   });
   if (guard || writes) {
     await context.routeWebSocket(/.*/, (socket) => {
       // A socket opens a connection of its own, and on this machine WebKit does that past the proxy.
       if (withoutConnections.has(context) && isThisMachine(new URL(socket.url()).hostname)) return void socket.close();
+      // A probe that acts on a field holds the context: a socket opened then never connects (see hold.ts).
+      if (holdsConnection(context)) return void socket.close();
       const server = socket.connectToServer();
       // The socket of Cloudflare's check passes what the page says, as its other requests pass: Cloudflare answers it and the site never gets it.
       const challenge = isChallenge(socket.url(), (host) => viaCloudflare.has(host));
@@ -583,6 +684,15 @@ export async function newContext(browser: Browser, options: ContextOptions = {},
         });
       }
       socket.onMessage((message) => {
+        // A probe that acts on a field holds back every frame, also to a write origin (see hold.ts).
+        if (holdsFrame(context)) return void (guard && guard.blocked++);
+        // While a hold is on (`withWritesHeld`) no frame leaves, whatever the run may send.
+        const hold = heldWrites.get(context);
+        if (hold && hold.holds > 0) {
+          hold.held++;
+          if (guard) guard.blocked++;
+          return;
+        }
         if (challenge) return void server.send(message);
         if (free) {
           // A frame takes one from the budget of the run, and past it, or too soon, it is held back; only a heartbeat or a message of the protocol is just noted.
@@ -594,6 +704,7 @@ export async function newContext(browser: Browser, options: ContextOptions = {},
               return playRecording(recording, (reply) => socket.send(reply));
             }
             if (!writes!.claim("SEND", socket.url(), { message: true }).ok) return void (guard?.active && guard.blocked++);
+            sentBy(guard);
             server.send(message);
             // Only a message with a test value starts a recording, and ends the one before it.
             const next = recordings!.start(socket.url(), message);
@@ -604,9 +715,13 @@ export async function newContext(browser: Browser, options: ContextOptions = {},
             return;
           }
           writes!.record("SEND", socket.url());
+          sentBy(guard);
           server.send(message);
         } else if (guard?.active) guard.blocked++;
-        else server.send(message);
+        else {
+          sentBy(guard);
+          server.send(message);
+        }
       });
     });
   }

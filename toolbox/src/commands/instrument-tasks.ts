@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { EXTENSION, extensionsOf, finishBudget, judgeBudget, verifyBudget, walkBudget, type Coverage } from "../lib/budget.ts";
 import { canonicalJson, pageLabels, readJson, sha256, sha256File, writeFileAtomic, writeJson } from "../lib/canonical.ts";
-import { buildDossier } from "../lib/dossier.ts";
+import { buildDossier, statesWith } from "../lib/dossier.ts";
+import { sideFilesOf } from "../lib/extractors.ts";
 import { dossierReads, nameOf, readsOfSession, requiredParts, unreadPartsProblems } from "../lib/dossier-view.ts";
 import { cliCall } from "../lib/commands.ts";
 
@@ -24,6 +25,8 @@ import { loadAllProcedures, type Procedure } from "../lib/procedures.ts";
 import { readTemplate } from "../lib/templates.ts";
 import { endOf, readBlockades, siteGivenUpNl, siteOutageNl, sitePauseNl, siteRefusalNl } from "../session/blockade.ts";
 import { loadRun, type RunData } from "../lib/rundata.ts";
+import { dossierContradictions } from "../lib/contradictions.ts";
+import { pagesWithMeasurements } from "../lib/row-nature.ts";
 import {
   canonicalCommand,
   citedObservations,
@@ -36,6 +39,7 @@ import {
   notSentPointProblems,
   openPoint,
   rowsToExplain,
+  placesToMeasure,
   searchableText,
   UNREACHABLE,
   validateCandidates,
@@ -451,7 +455,10 @@ export function coverageOf(run: RunData, procedure: Pick<Procedure, "inapplicabl
   const keys = procedure.inapplicableIfZero;
   // Run data built by hand may come without the pages of the inventory: then nothing was counted anywhere.
   const counted = new Set((run.inventory.pages ?? []).filter((page) => keys.some((key) => typeof page.counts[key] === "number" && (page.counts[key] as number) > 0)).map((page) => page.url));
-  const types = keys.length === 0 ? model.pageTypes : model.pageTypes.filter((type) => type.pages.some((url) => counted.has(url)));
+  // An element that only stands in an opened state (a step of a process, a dialog) counts on the page types of that state.
+  const withElement = new Set(keys.flatMap((key) => statesWith(run, key).map((row) => row.state)));
+  const inStates = new Set((run.siteStates?.states ?? []).filter((state) => withElement.has(state.id)).flatMap((state) => state.pageTypes));
+  const types = keys.length === 0 ? model.pageTypes : model.pageTypes.filter((type) => type.pages.some((url) => counted.has(url)) || inStates.has(type.id));
   const ids = new Set(types.map((type) => type.id));
   const components = model.components.filter((component) => component.pageTypes.some((id) => ids.has(id))).length;
   return { pageTypes: types.length, states: types.length === 0 ? 0 : components + model.processes.length + model.blockers.length };
@@ -1016,6 +1023,8 @@ async function writeTasks(runDir: string, options: TaskOptions, previous: Instru
     const dossierPath = join(dir, "dossier.json");
     const dossier = (options.buildDossier ?? buildDossier)(run, procedure);
     const dossierSha256 = await writeJson(join(runDir, dossierPath), dossier);
+    // What a part of the dossier holds too much of to show in it, such as every row of the language of the blocks.
+    for (const file of sideFilesOf(dossier)) await writeJson(join(runDir, file.path), file.content);
     const earlier = previous?.tasks.find((entry) => entry.criterion === procedure.id);
     const judgeSession = earlier?.judge.session ?? SESSION_BASE.judges(procedure.id);
     // Besides the walks, the sweep: what it measured that the role alone does not settle.
@@ -1545,7 +1554,13 @@ export async function checkInstrumentVerdict(runDir: string, criterionId: string
     decisiveCommands: task.decisiveCommands,
     recommendationRules: task.recommendationRules ?? [],
     explainOnPass: rowsToExplain(dossier.evidence, task.passExplains ?? []),
+    measureOnPass: placesToMeasure(dossier.evidence, criterionId),
     engineFailures: failedEngineRules(dossier.evidence),
+    // Every round holds a finding to an observation at its place (#871) and to what code measured against it (#867).
+    pagesOf: (ref: string) => pagesOfObservation(observations.records.get(ref), dossier.legend),
+    addressedPages: addressedPages(dossier.legend),
+    contradictions: dossierContradictions(dossier.evidence, criterionId),
+    measuredPages: pagesWithMeasurements(dossier.evidence),
     fileExists: (ref: string) => !ref.includes("..") && existsSync(join(runDir, ref)),
     sourceText: sourceTexts(runDir, observations.records, dossier),
     ...(dossier.site?.baseUrl ? { siteHosts: siteHosts(dossier.site) } : {}),
@@ -1566,8 +1581,6 @@ export async function checkInstrumentVerdict(runDir: string, criterionId: string
       session: part.session,
       judge: await readJson<Verdict>(join(runDir, task.judge.output)),
       ...procedureOfTask(runDir, part.prompt),
-      pagesOf: (ref) => pagesOfObservation(observations.records.get(ref), dossier.legend),
-      addressedPages: addressedPages(dossier.legend),
       cannotReceive: (criterion) => receiving.get(criterion) ?? null,
     });
   }
