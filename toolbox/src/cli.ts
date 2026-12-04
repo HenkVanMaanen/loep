@@ -558,7 +558,7 @@ async function main(): Promise<void> {
     }
   }
   // A run that was given a test environment at inventory may write there; every other run holds all writes back.
-  const { confirmDeclaration, decideWrites, DEFAULT_WRITE_SPACING_SECONDS, extendDeclaration, grantOriginsOf, grantsOf, LOCAL_TEST_ENVIRONMENT_NL, recordWrites, setRunWrites, raiseWrites, spacingNl, writeAccess, writesForRun } = await import("./lib/writes.ts");
+  const { DECLARATION_FILE, declareForRun, decideWrites, forgetDeclaration, DEFAULT_WRITE_SPACING_SECONDS, extendDeclaration, grantOriginsOf, grantsOf, LOCAL_TEST_ENVIRONMENT_NL, recordWrites, setRunWrites, raiseWrites, spacingNl, writeAccess, writesForRun } = await import("./lib/writes.ts");
   // `writes --add-origin` extends a declaration, so it takes --declared-by too.
   const extending = command === "writes" && values["add-origin"] !== undefined;
   if (command !== "inventory" && (values["allow-writes"] || values["test-environment"] !== undefined || (values["declared-by"] !== undefined && !extending) || (values["max-writes"] !== undefined && command !== "writes"))) {
@@ -680,9 +680,18 @@ async function main(): Promise<void> {
     }
     case "inventory": {
       if (!target || !values.out) throw new Error("inventory needs a URL and --out <run>");
-      const permission = decideWrites(target, { allowWrites: values["allow-writes"], testEnvironment: values["test-environment"], declaredBy: values["declared-by"], maxWrites: values["max-writes"] });
-      // A declared test environment is confirmed by a person at a terminal before anything starts.
-      if (permission && grantsOf(permission).some((grant) => grant.declaredBy)) Object.assign(permission, await confirmDeclaration(permission));
+      let permission = decideWrites(target, { allowWrites: values["allow-writes"], testEnvironment: values["test-environment"], declaredBy: values["declared-by"], maxWrites: values["max-writes"] });
+      // A declared test environment is confirmed by a person at a terminal before anything starts, and kept in the
+      // run directory at once: a retry there after a failed inventory reuses it. An inventory without a declaration
+      // forgets one that was kept, so a declaration that was taken away never comes back.
+      if (permission && grantsOf(permission).some((grant) => grant.declaredBy)) {
+        const { originsOfRun } = await import("./lib/origins.ts");
+        const declared = await declareForRun(values.out, permission, { target, site: originsOfRun(target, values["also-origin"]), mailbox: values.mailbox !== undefined || values["mail-link-origin"] !== undefined });
+        permission = declared.permission;
+        const { DECLARATION_IGNORE_NL, ignoreSecrets } = await import("./lib/login.ts");
+        ignoreSecrets(values.out, [DECLARATION_FILE], DECLARATION_IGNORE_NL);
+        for (const note of declared.notesNl) process.stdout.write(`${note}\n`);
+      } else forgetDeclaration(values.out);
       const { confirmMailbox, decideMailbox, recordMailbox, runAddress } = await import("./lib/mailbox.ts");
       const mailbox = values.mailbox === undefined ? null : decideMailbox(values.mailbox, permission, undefined, values["mail-link-origin"]);
       // A mailbox on another machine holds real mail: a person confirms it before anything starts.
@@ -723,6 +732,8 @@ async function main(): Promise<void> {
         await recordMailbox(values.out, mailbox.mark);
         process.stdout.write(`mailbox aangesloten (${mailbox.mark.kind}): de testwaarde email in een formulier gaat naar het adres van deze run, en mail wait neemt de links uit de mail. Adres en codes staan alleen in secrets.json, buiten het zegel en het rapport.\n`);
       }
+      // The inventory succeeded and the manifest holds the permission: a later inventory confirms anew.
+      forgetDeclaration(values.out);
       // One block per grant: a site on this machine and a chat declared next to it each have their own budget.
       for (const grant of permission ? grantsOf(permission) : []) {
         const origins = grantOriginsOf(grant);
