@@ -228,7 +228,7 @@ test("een andere fout start de agent niet opnieuw (#900)", async () => {
 test("agents die tegelijk draaien starten een paar seconden na elkaar, een agent alleen start meteen (#900)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "waves-opencode-"));
   const times = join(dir, "times");
-  writeFileSync(join(dir, "opencode"), `#!/bin/sh\n'${process.execPath}' -e 'console.log(Date.now())' >> '${times}'\nsleep 1\nprintf '%s\\n' '{"type":"text","part":{"text":"klaar"}}'\n`, { mode: 0o755 });
+  writeFileSync(join(dir, "opencode"), `#!/bin/sh\n'${process.execPath}' -e 'console.log(Math.round(performance.timeOrigin))' >> '${times}'\nsleep 1\nprintf '%s\\n' '{"type":"text","part":{"text":"klaar"}}'\n`, { mode: 0o755 });
   await withPacing({ staggerMs: 400 }, () =>
     withPath(dir, async () => {
       const alone = Date.now();
@@ -242,8 +242,12 @@ test("agents die tegelijk draaien starten een paar seconden na elkaar, een agent
   );
   const started = readFileSync(times, "utf8").trim().split("\n").map(Number).sort((a, b) => a - b);
   assert.equal(started.length, 3);
-  assert.ok(started[1]! - started[0]! >= 350, `tweede start na ${started[1]! - started[0]!} ms`);
-  assert.ok(started[2]! - started[1]! >= 350, `derde start na ${started[2]! - started[1]!} ms`);
+  // The fake records when its node process began (performance.timeOrigin), not when node finished booting, but
+  // the start of sh and node still varies on a busy runner, so one gap can come out short by that much. Without
+  // staggering the gaps are close to 0, and a stagger that is too short stays below the sum of two 400 ms gaps.
+  assert.ok(started[1]! - started[0]! >= 200, `tweede start na ${started[1]! - started[0]!} ms`);
+  assert.ok(started[2]! - started[1]! >= 200, `derde start na ${started[2]! - started[1]!} ms`);
+  assert.ok(started[2]! - started[0]! >= 650, `derde start ${started[2]! - started[0]!} ms na de eerste`);
 });
 
 test("een agent draait op het model van de run, of op dat van zijn rol (#787)", async () => {
