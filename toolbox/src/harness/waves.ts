@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, relative, isAbsolute } from "node:path";
 import { AGENTS_LOG, recordJudgedOn } from "../lib/judged-on.ts";
 import { agentArgs, choiceNl, finalTextOf, isClaude, notReadyNl, programOf, regieEnvOf, sameChoice, secretValues, streamErrorsOf, toChoice, toolsUsed, type Choice, type RawChoice } from "./backend.ts";
+import { ownFailureAnswerNl, ownFailureOf } from "./agent-errors.ts";
 import { askModel, type Answer } from "./probe.ts";
 import { signalTree } from "./process.ts";
 import { putAgent, startedNl, takeRun } from "./started.ts";
@@ -192,13 +193,17 @@ interface Ended {
   code: number | null;
   last: string;
   busy: boolean;
+  /** Why the agent stopped through a fault of its own, such as a context that ran full, or null (#915). */
+  own: string | null;
 }
 
 /**
  * One agent: one question, one answer, nothing kept. An agent that exited with a non-zero code, or whose
  * stream holds an error of the model, has no answer: the promise rejects, and the workflow counts it as
  * no attempt instead of a failed one, so its task comes back in the next round. An agent that stopped on
- * a busy database starts again first, a few times, and the workflow never hears of it (#900).
+ * a busy database starts again first, a few times, and the workflow never hears of it (#900). An agent that
+ * stopped through a fault of its own, such as a context that ran full, gets an answer that says so, and the
+ * workflow counts it as an attempt without a result (#915).
  */
 export async function runAgent(choice: Choice, prompt: string, options: AgentOptions, cwd: string, run: string, log: (line: string) => void = unread): Promise<string> {
   const program = programOf(choice);
@@ -214,6 +219,8 @@ export async function runAgent(choice: Choice, prompt: string, options: AgentOpt
       started();
     }
     const ended = await starts;
+    // A context that ran full or a limit of turns is the agent, not the model: an attempt without a result (#915).
+    if (ended.own !== null) return ownFailureAnswerNl(ended.own);
     if (ended.answer !== null && ended.code === 0) return ended.answer;
     if (ended.busy && restarts < pacing.busyRestarts && !stopping) {
       log(`${options.label ?? "agent"}: ${program} vond zijn database bezet, opnieuw over ${Math.round(pacing.busyPauseMs / 1000)}s (${restarts + 1} van ${pacing.busyRestarts}); dit telt niet als poging`);
@@ -283,7 +290,7 @@ function startAgent(choice: Choice, prompt: string, options: AgentOptions, cwd: 
       if (unplaced !== null) return reject(unplaced);
       const answer = finalTextOf(choice.agent, out);
       const last = redact(err.trim().split("\n").at(-1) ?? "", secretValues(choice));
-      resolve({ answer, code, last, busy: (answer === null || code !== 0) && stoppedOnBusyDatabase(choice, out, err) });
+      resolve({ answer, code, last, busy: (answer === null || code !== 0) && stoppedOnBusyDatabase(choice, out, err), own: ownFailureOf(choice.agent, out, code) });
     });
   });
 }
