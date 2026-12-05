@@ -212,6 +212,64 @@
     })(doc);
     return found;
   }
+  // A button that opens a menu or window says so with aria-expanded, on itself or on the component around it.
+  function expanded(b) {
+    if (!b) return false;
+    if (b.getAttribute("aria-expanded") === "true") return true;
+    var host = b.getRootNode && b.getRootNode().host;
+    return !!(host && host.getAttribute && host.getAttribute("aria-expanded") === "true");
+  }
+  // Any open window in a copy, wherever it sits among the shadow roots.
+  function openDialog(d) {
+    var found = null;
+    (function walk(scope) {
+      scope.querySelectorAll("*").forEach(function (n) {
+        if (!found && n.tagName === "DIALOG" && n.open) found = n;
+        if (!found && n.shadowRoot) walk(n.shadowRoot);
+      });
+    })(d);
+    return found;
+  }
+  // Opening a menu or window in a copy is a click, and a click toggles: a second one closes again. So
+  // click only while it is closed, look again a moment later, and click once more if the button or its
+  // component was not ready yet, for at most two seconds from the first click. A copy that is still
+  // loading after a jump gets up to ten seconds to show the button. Jumping and playing end alike.
+  // A click that was just given has not shown yet: the component updates a moment later. A second
+  // click in that moment would close it again, so it counts as open for a short while.
+  function opening(b) { return !!(b && b.pfClicked && performance.now() - b.pfClicked < 400); }
+  function press1(b) {
+    try { b.focus({ preventScroll: true }); } catch (err) { /* not focusable yet */ }
+    b.pfClicked = performance.now();
+    b.click();
+  }
+  // Do something with an element of a copy as soon as it is there: right away while playing, and after
+  // a jump into the middle of a moment once the copy has loaded, for at most ten seconds.
+  function when(getDoc, find, fn, alive) {
+    var until = performance.now() + 10000;
+    (function attempt() {
+      if (alive && !alive()) return;
+      var d = getDoc(), el = d && find(d);
+      if (el) fn(el, d);
+      else if (performance.now() < until) setTimeout(attempt, 100);
+    })();
+  }
+  function openIn(getDoc, find, isOpen, missing) {
+    var now = performance.now(), until = now + 10000, seen = false;
+    (function attempt() {
+      var d = getDoc(), b = d && find(d);
+      if (b && isOpen(d, b)) return;
+      if (b) {
+        if (!seen) until = Math.min(until, performance.now() + 2000);
+        seen = true;
+        if (!opening(b)) press1(b);
+      }
+      if (performance.now() < until) setTimeout(function () {
+        var d2 = getDoc(), b2 = d2 && find(d2);
+        if (!(b2 && isOpen(d2, b2))) attempt();
+      }, 300);
+      else if (!seen && missing) missing();
+    })();
+  }
 
   // ---------- one replay: the whole state as it follows from the run time ----------
 
@@ -225,6 +283,9 @@
     nowL: part("nowL"), nowR: part("nowR"), countL: part("countL"), countR: part("countR"), restL: part("restL"), restR: part("restR"),
     clock: ui.clock, rate: ui.rate, criteria: ui.criteria
   };
+  // The camera moves the world, never the view. Focus that lands in a copy (a menu that opens, a window
+  // that takes focus) makes the browser scroll the view to show it, and then the stage is empty: undo it.
+  el.view.addEventListener("scroll", function () { if (el.view.scrollTop || el.view.scrollLeft) { el.view.scrollTop = 0; el.view.scrollLeft = 0; } });
 
   // ---------- the band: every page, in the order of the run ----------
 
@@ -647,6 +708,26 @@
       m.classList.add("pf-m-now");
       lastMark[side] = { m: m, seq: ++markSeq, world: world };
     }
+    return m;
+  }
+  // A mark on an element in a live copy goes along with that element while both are there: a window
+  // that slides open, a menu that unfolds or a field that pushes it down never leaves the ring behind
+  // where the element was when it was drawn. box(r) turns the element's rectangle into the box of the mark.
+  function follow(e, m, el, box) {
+    if (!m || !el) return m;
+    (function place() {
+      if (!m.isConnected || !el.isConnected) return;
+      var r = el.getBoundingClientRect();
+      if (r.width) {
+        var b = box(r);
+        m.style.left = b[0] + "px";
+        m.style.top = b[1] + "px";
+        m.style.width = Math.max(b[2], 4) + "px";
+        m.style.height = Math.max(b[3], 4) + "px";
+        ["L", "R"].forEach(function (side) { if (lastMark[side] && lastMark[side].m === m) lastMark[side].world = { x: e.x + b[0] + b[2] / 2, y: e.y + b[1] + b[3] / 2 }; });
+      }
+      requestAnimationFrame(place);
+    })();
     return m;
   }
   // When a page moves on to its next variant, what passed goes; what needs a closer look stays.
@@ -1100,12 +1181,12 @@
     f312: { hold: 3, lines: [L("3.1.2 voldoet niet: een link begint met vijf Engelse woorden, zonder eigen taal.", 0.1)] },
     c312: { hold: 2, lines: [L("De controleur meet 3.1.2 opnieuw op een verse pagina en komt tot hetzelfde oordeel.", 0.1)] },
     f144: { hold: 6, lines: [L("De agent zet de pagina op 200%. De tekst in het citaatblok wordt maar 1,78 keer zo groot: 1.4.4 voldoet niet.", 0.1)] },
-    f247: { hold: 7, lines: [L("In de laatste ronde draait 2.4.7 om. De aanleiding kwam om 15:13 van de controleur van 2.4.11.", 0.1),
-      L("Na Enter op Link toevoegen schuift de knop met de focus van 725 naar 857 pixels, onder de rand van het scherm van 800. Ernst: midden.", 7.9)] },
+    f247: { hold: 15, lines: [L("In de laatste ronde draait 2.4.7 om. De aanleiding kwam om 15:13 van de controleur van 2.4.11.", 0.1),
+      L("Na Enter op Link toevoegen schuift de knop met de focus van 725 naar 857 pixels, onder de rand van het scherm van 800. Ernst: midden.", 6.8)] },
     f246: { hold: 4, lines: [L("2.4.6 voldoet niet: op " + pn(13) + " staan onder één kop twee uitklappers die allebei Praktische tips heten, met verschillende tips erin.", 0.1)] },
     f246b: { hold: 4, lines: [L("Nagemeten in NeRDS 0.3.14: de twee uitklappers hebben nu elk een eigen naam. 2.4.6 is opgelost.", 0.1)] },
-    f211: { hold: 6, lines: [L("Meten is nog geen oordelen. De regel-engine Alfa meldt op de startpagina " + sia84() + " scrollgebieden die het toetsenbord niet bereikt, zoals deze paginatitel.", 0.1),
-      L("De controleur meet: overflow visible, de titel scrolt niet. 2.1.1 voldoet.", 6)] },
+    f211: { hold: 11, lines: [L("Meten is nog geen oordelen. De regel-engine Alfa meldt op de startpagina " + sia84() + " scrollgebieden die het toetsenbord niet bereikt, zoals deze paginatitel.", 0.1),
+      L("De controleur meet: overflow visible, de titel scrolt niet. 2.1.1 voldoet.", 6.7)] },
     f1412: { hold: 5, lines: [L("Met de ruimere tekstafstand uit WCAG past Over NeRDS niet meer in de navigatie. De link schuift achter de knop Meer opties en blijft te bereiken: 1.4.12 voldoet.", 0.1)] },
     closing: { hold: 4, lines: [L("Dit was het hele onderzoek: 29 pagina's, de metingen links, de agents rechts, en 55 oordelen.", 0.1)] },
     evaluated: { at: evaluated, lines: [L(clock(evaluated).slice(0, 5) + ": elk criterium heeft een oordeel. Het onderzoek zelf duurde drie uur.")] },
@@ -1236,7 +1317,7 @@
   // at its end (putting things back, the camera going out) moves along with the new end. A moment
   // that draws itself frame by frame (tick) is never shortened, only lengthened.
   // Between two moments the next line comes at most GAP and HURRY after the last one ended.
-  var BREATH = 0.7, GAP = 0.5, HURRY = 0.2;
+  var BREATH = 0.7, LEAVE = 0.45, GAP = 0.5, HURRY = 0.2;
   // Within a moment, where the voice is silent, the picture goes faster: the next line comes after
   // QUIET at most, the end of the moment after GAP. Each step that happens in between keeps BEAT.
   var QUIET = 0.7, BEAT = 0.25;
@@ -1259,7 +1340,8 @@
     var b = h.id && BOOK[h.id];
     if (!b || !b.lines.some(function (l) { return l.file; })) return;
     var base = h.d, end = base - 0.05, need = 0, moving = 0;
-    b.lines.forEach(function (l) { need = Math.max(need, l.after + (l.file ? l.seconds + BREATH : l.quiet ? 0 : reading(l.text))); });
+    // After the last word the picture stays a breath, and only then the camera leaves (a slide has no camera).
+    b.lines.forEach(function (l) { need = Math.max(need, l.after + (l.file ? l.seconds + BREATH + (b.slide ? 0 : LEAVE) : l.quiet ? 0 : reading(l.text))); });
     h.actions.forEach(function (a) { if (a[0] < end) moving = Math.max(moving, a[0] + 0.3); });
     h.path.forEach(function (k) { if (k[0] < base - 0.45) moving = Math.max(moving, k[0]); });
     moving = Math.max(moving, h.busyUntil || 0);
@@ -1647,19 +1729,22 @@
     return byText(d, "a", name);
   }
   var ring = null;
+  var focusSeq = 0;
   function focusOn(fr, name) {
+    var seq = ++focusSeq;
     if (ring) { ring.remove(); ring = null; }
-    var d = doc(fr);
-    if (!d) return;
     var e = fr.e;
     if (name === null) {
-      if (d.activeElement && d.activeElement.blur) d.activeElement.blur();
+      var d = doc(fr);
+      if (d && d.activeElement && d.activeElement.blur) d.activeElement.blur();
       ring = mark(e, [fr.x + 40, 520, fr.width * fr.scale - 80, 80], "pf-m-outside", "R");
       if (ring) ring.textContent = "focus buiten de pagina";
       return;
     }
-    var target = stopElement(d, name);
-    if (!target) return;
+    if (IN_MENU[name]) when(function () { return doc(fr); }, menuButton, function (mb) { if (!expanded(mb) && !opening(mb)) press1(mb); }, function () { return seq === focusSeq; });
+    when(function () { return doc(fr); }, function (d) { return stopElement(d, name); }, function (target, d) { focusTarget(fr, e, d, target, seq); }, function () { return seq === focusSeq; });
+  }
+  function focusTarget(fr, e, d, target, seq) {
     // The key itself goes to the element that has focus, so a menu that closes on Tab closes; the focus then moves the way the run saw it.
     var active = d.activeElement;
     while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
@@ -1667,14 +1752,22 @@
     e.box.removeAttribute("inert");
     try { target.focus({ focusVisible: true, preventScroll: true }); } catch (err) { target.focus({ preventScroll: true }); }
     e.box.setAttribute("inert", "");
-    var r = target.getBoundingClientRect();
-    ring = mark(e, [fr.x + (r.left - 6) * fr.scale, (r.top - 6) * fr.scale, (r.width + 12) * fr.scale, (r.height + 12) * fr.scale], "pf-m-now", "R");
+    function box(r) { return [fr.x + (r.left - 6) * fr.scale, (r.top - 6) * fr.scale, (r.width + 12) * fr.scale, (r.height + 12) * fr.scale]; }
+    // An item in a menu that is still unfolding has no size yet: the ring comes as soon as it has one.
+    var tries = 0;
+    (function place() {
+      if (seq !== focusSeq || ring || !target.isConnected) return;
+      var r = target.getBoundingClientRect();
+      if (r.width) ring = follow(e, mark(e, box(r), "pf-m-now", "R"), target, box);
+      else if (++tries < 40) setTimeout(place, 50);
+    })();
   }
+  function menuButton(d) { return byText(d, "button", "Meer opties"); }
   function menu(fr) {
-    var d = doc(fr);
-    var button = d && byText(d, "button", "Meer opties");
-    if (button) { button.focus(); button.click(); }
+    openIn(function () { return doc(fr); }, menuButton, function (d, b) { return expanded(b); });
   }
+  // A stop in the menu: a menu that is closed opens first, so the focus never goes to an item nobody sees.
+  var IN_MENU = { "Feedback": true, "GitHub": true, "Over NeRDS": true };
   // times: reload, menu open, focus on the first stop, then one per Tab. Or t0 and a gap between them.
   function tabTimes(stops, t0, gap) {
     var list = [t0, t0 + 0.9, t0 + 1.5];
@@ -2196,7 +2289,7 @@
         // One pixel narrower the whole bar folds into a Menu button; at 1008 Meer opties is back.
         [word("recorded2", 0, 1, 0.05, 1.6), function (fr) { fr.frame.width = 1007; setMode(fr.e, "licht", "licht, 1007 breed"); }],
         [word("recorded2", 0, 1, 0.5, 2.3), function (fr) { fr.frame.width = 1008; setMode(fr.e, "licht", "licht, 1008 breed"); var b = moreButton(fr); if (b) b.focus({ focusVisible: true, preventScroll: true }); }],
-        [word("recorded2", 0, 1, 0.85, 2.9), function (fr) { var b = moreButton(fr); if (b) b.click(); else press(fr, navRecipe.steps); }],
+        [word("recorded2", 0, 1, 0.85, 2.9), function (fr) { openIn(function () { return doc(fr); }, function () { return moreButton(fr); }, function (d, b) { return expanded(b); }, function () { press(fr, navRecipe.steps); }); }],
         [word("recorded2", 0, 1, 1, 3.3), function () { tile("R", agentTile(cmd("verken-0195"))); if (newBoxes[1]) newBoxes[1].classList.add("pf-box-in"); }]] });
     more("recorded2", "Opgenomen: Meer opties", nClick[0]);
 
@@ -2364,12 +2457,13 @@
     var f = crit("2.4.7").finish;
     if (!f) return;
     var btn = null, e = home, ox = (W - 320) / 2;
+    function linkButton(d) { var b = byText(d, "button", "Link toevoegen"); return b; }
     function ringAt(fr) {
-      var d = doc(fr), b = d && byText(d, "button", "Link toevoegen");
-      if (!b) return;
-      btn = b;
-      var r = b.getBoundingClientRect();
-      mark(e, [ox + r.left - 4, r.top - 4, r.width + 8, r.height + 8], "pf-m-now", "R");
+      when(function () { return doc(fr); }, linkButton, function (b) {
+        btn = b;
+        function box(r) { return [ox + r.left - 4, r.top - 4, r.width + 8, r.height + 8]; }
+        follow(e, mark(e, box(b.getBoundingClientRect()), "pf-m-now", "R"), b, box);
+      });
     }
     var h = spot("f247", f[0], { page: e, width: 320, height: 800, view: [ox - 160, 0, 640, 1000],
       // The trigger on "zag iets"; the window on the narrow screen when the agent measures again; Enter
@@ -2377,9 +2471,9 @@
       steps: [[word("f247", 0, 1, 0.3, 0.3), function () {
           tile("R", { k: "act", c: "act", sign: "↻", text: "2.4.11", p: "15:13", say: "Aanleiding: de controleur van 2.4.11, om 15:13.", cls: "pf-hi" });
         }],
-        [word("f247", 1, 0, 0.5, 0.6), function (fr) { var d = doc(fr), b = d && byText(d, "button", "Feedback"); if (b) b.click(); }],
+        [word("f247", 1, 0, 0.5, 0.6), function (fr) { openIn(function () { return doc(fr); }, function (d) { return byText(d, "button", "Feedback"); }, function (d, b) { return expanded(b) || !!openDialog(d); }); }],
         [word("f247", 1, 1, 0.05, 1.4), function (fr) { ringAt(fr); }],
-        [word("f247", 1, 1, 0.4, 2.4), function (fr) { if (btn) { btn.click(); } }],
+        [word("f247", 1, 1, 0.4, 2.4), function (fr) { when(function () { return doc(fr); }, linkButton, function (b) { if (!fr.entered) { fr.entered = true; b.click(); } }); }],
         [word("f247", 1, 1, 0.6, 2.9), function (fr) { [e.wide].forEach(function (layer) { while (layer.firstChild) layer.removeChild(layer.firstChild); }); ringAt(fr); }],
         [word("f247", 1, 3, 0.5, 3.4), function () {
           tile("R", { k: "act", c: "act", sign: "↓", text: "725 → 857", p: pn(1) + " 320", say: "2.4.7 voldoet niet: de knop met de focus schuift van 725 naar 857 pixels, onder de rand van 800. Ernst: midden.", cls: "pf-bad" });
@@ -2391,8 +2485,9 @@
   // Mark an element found in the copy; side "R" gives it the line of the moment.
   function markIn(fr, e, el, cls, side, ox) {
     if (!el) return null;
+    function box(r) { return [(ox || 0) + r.left - 4, r.top - 4, r.width + 8, r.height + 8]; }
     var r = el.getBoundingClientRect();
-    return r.width ? mark(e, [(ox || 0) + r.left - 4, r.top - 4, r.width + 8, r.height + 8], cls, side) : null;
+    return r.width ? follow(e, mark(e, box(r), cls, side), el, box) : null;
   }
   function tipsIn(fr) {
     var d = doc(fr);
@@ -2424,7 +2519,8 @@
     var box = found[9];
     var h = spot("f211", style[0], { page: home, box: box, cls: "pf-m-failed", note: "melding van Alfa", view: [box[0] - 60, box[1] - 140, box[2] + 120, 420],
       tile: function () { return agentTile(found); },
-      steps: [[3, function () {
+      // The measurement of the checker on the line that says it.
+      steps: [[BOOK.f211.lines[1].after + 0.3, function () {
         [home.wide].forEach(function (layer) { while (layer.firstChild) layer.removeChild(layer.firstChild); });
         mark(home, [box[0] - 4, box[1] - 4, box[2] + 8, box[3] + 8], "pf-m-passed", "R");
         tile("R", agentTile(style));
@@ -2465,7 +2561,7 @@
       steps: [[word("f1412", 0, 0, 0.85, 0.4), function (fr) { var d = doc(fr); linkMark = d && markIn(fr, home, byText(d, "a", "Over NeRDS"), "pf-m-agent", null); }],
         [word("f1412", 0, 1, 0.1, 0.6), function (fr) { if (linkMark) linkMark.remove(); spaced(fr); }],
         [word("f1412", 0, 2, 0.3, 1.8), function (fr) { markIn(fr, home, more1(fr), "pf-m-agent", "R"); }],
-        [word("f1412", 0, 2, 0.55, 2.6), function (fr) { var b = more1(fr); if (b) b.click(); tile("R", agentTile(click)); }],
+        [word("f1412", 0, 2, 0.55, 2.6), function (fr) { openIn(function () { return doc(fr); }, function () { return more1(fr); }, function (d, b) { return expanded(b) || !!openPopover(d); }); tile("R", agentTile(click)); }],
         [word("f1412", 0, 2, 0.9, 3.4), function (fr) { markIn(fr, home, openPopover(doc(fr)), "pf-m-now", null); }]] });
     verdictCell("1.4.12", h);
     more("f1412", "1.4.12 voldoet", click[0]);
@@ -2561,7 +2657,7 @@
     // The criteria where what VoiceOver said serves as evidence light up in the panel while it lasts.
     var voHold = cue("voiceover", v.at, 13, [[0, null], [2, sheet], [12, sheet], [13, overview]], [
       [BOOK.voiceover.lines[0].after, function () { line("voiceover"); }],
-      [1.2, function () { var d = vdoc(), b = d && d.getElementById("feedback-open"); if (b) b.click(); }],
+      [1.2, function () { openIn(vdoc, function (d) { return d.getElementById("feedback-open"); }, function (d, b) { return expanded(b) || !!openDialog(d); }); }],
       [3.5, function () { speak(0); }],
       [6, function () { speak(1); }],
       [8.5, function () { speak(2); }],
