@@ -567,6 +567,9 @@
     if (taggedPages.length) pinTags(c, v);
     if (voPanel && voPanel.corner) placeVo(c, v);
     // Lines of a fixed width on screen, recalculated only when the zoom changes a step.
+    // From afar the labels of a moment would be larger than the pages they belong to.
+    var far = c.s < 0.4;
+    if (far !== el.world.classList.contains("pf-far")) el.world.classList.toggle("pf-far", far);
     var step = Math.round(Math.log(c.s) / Math.log(1.25));
     if (step !== pxStep) { pxStep = step; el.world.style.setProperty("--pf-px", (1 / Math.pow(1.25, step)).toFixed(4) + "px"); }
   }
@@ -800,6 +803,10 @@
   function capacity(list) {
     if (!list.cols) {
       var w = list.clientWidth, h = list.clientHeight;
+      // The numbers of the checker stand above the right wall for a while, and grow as the observation is
+      // written. The wall is counted at its full height all the same, so how many tiles it holds does not
+      // depend on when it was measured; it is aligned at the bottom, and only its oldest rows go under.
+      if (list === el.right && obSheet && obSheet.offsetHeight) h += obSheet.offsetHeight + (parseFloat(getComputedStyle(obSheet).marginBottom) || 0);
       // A wall that has given way to the desk has no size: it keeps the size it had, until it is back.
       if (!w && list.lastCols) return list.lastCols * list.lastRows;
       list.cols = Math.max(1, Math.floor((w + TILE_GAP) / (TILE + TILE_GAP)));
@@ -1032,6 +1039,12 @@
   });
   var otherRepairs = M.repairs.filter(function (r) { return r.criterion !== "2.4.3"; });
   var VO = M.voiceover, R = M.repair, signer = M.signer;
+  // When the fields of the observation are written in its moment, in seconds: typing starts and ends.
+  // On the second line of the moment: typing starts as the voice says the checker writes it down
+  // (about 1.3 s into the line), and no number goes under Bewijs before the voice says Bewijs (4.2 s in).
+  var FORM = { checked: [6.2, 7], how: [7.1, 8.6], observed: [8.7, 14.7], bewijs: 9.4, machine: 14.9, end: 16.3 };
+  var SENT = (FORM.observed[1] - FORM.observed[0]) / M.observation.observed.length;
+  var OBS_P03 = M.observation.steps.filter(function (s) { return s.id === "v-243-0034"; })[0];
   var SENTENCE = "Tab vanuit het menu Meer opties slaat de rest van de pagina over";
   // The count of the engine rule that reports scroll areas without a keyboard, on the start page.
   // The first evaluation after the last round: every criterion has its verdict.
@@ -1062,10 +1075,13 @@
     voiceover: { hold: 13, lines: [L("Nu luistert loep met een echte schermlezer: VoiceOver in Safari, op " + pn(VO[0].n) + ".", 0.1),
       L("Verderop dient wat VoiceOver zei als bewijs bij de oordelen over 3.3.1, 4.1.2, 4.1.3 en 3.3.7. Geen bevinding steunt erop.", 8.5)] },
     judge: { hold: 13, lines: [L("De beoordelaar van 2.4.3 opent het menu Meer opties op " + pn(M.page) + ", 700 breed, en drukt één keer op Tab. De focus gaat naar GitHub.", 0.1)] },
-    check: { hold: 13, lines: [L("De controleur drukt drie keer op Tab. Na GitHub verlaat de focus de pagina.", 0.1)] },
+    w1: { hold: 12.8, lines: [L("De controleur gaat niet af op het oordeel over 2.4.3 en probeert het zelf. Eerst " + pn(OBS_P03.n) + ", op " + OBS_P03.width + " breed. Menu open, één keer Tab, en de focus is van de pagina af.", 0.1)] },
+    w3: { hold: 7, lines: [L("Dan kijkt de controleur in de code. Het menu staat helemaal achteraan, na de voet.", 0.1)] },
+    check: { hold: 14, lines: [L("Dan " + pn(M.page) + ", op 700 breed. Drie keer Tab: na GitHub verlaat de focus de pagina.", 0.1)] },
     finding: { hold: null, lines: [L("2.4.3 voldoet niet: " + M.finding.title + ".", 0.1),
-      L("De controleur vond hetzelfde op een andere pagina, op een andere breedte: P03, 1008 breed. Ook daar verlaat de focus de pagina na het menu.", 4.7)] },
-    report: { hold: 11.5, lines: [L("Om 19:24 loopt de evaluatie nog eens, en het rapport is klaar. loep schrijft het zelf, van voorblad tot bijlagen.", 0.1), L("2.4.3 voldoet niet: “" + SENTENCE + "”.", 7)] },
+      L("Ruim twee minuten later schrijft de controleur op wat er te zien was. Onder Bewijs komen negen meetnummers, en elk nummer is een meting die je net zag.", 4.5)] },
+    report: { hold: 18, lines: [L("Om 19:24 loopt de evaluatie nog eens, en het rapport is klaar. loep schrijft het zelf, van voorblad tot bijlagen.", 0.1), L("2.4.3 voldoet niet: “" + SENTENCE + "”.", 7),
+      L("In bijlage A staat die waarneming woord voor woord, met dezelfde negen nummers.", 12.2)] },
     sign: { hold: 12, lines: [L("Een mens leest het rapport en tekent het: " + signer.role + ", " + signer.organisation + ".", 0.1),
       L("Daarna is het verzegeld: een sha256 over het getekende rapport. Wie een teken verandert, krijgt een ander zegel.", 6)] },
     repair: { hold: 26, lines: [L("De bevinding was niet nieuw: een eerder onderzoek met loep vond haar al op " + R.earlier.date + ".", 4),
@@ -1332,8 +1348,11 @@
     if (c[6]) spec.cls = "pf-bad";
     return spec;
   }
+  // A command a moment plays itself gets its tile from that moment, not a second one from the clock.
+  var owned = {};
   D.commands.forEach(function (c) {
     at(c[0], function () {
+      if (owned[c[8]]) return;
       tile("R", agentTile(c));
       var e = byN[c[4]];
       if (e && e.box.classList.contains("pf-chosen")) blink(e, c[9] && c[5] === W && e.mode !== "smal" ? c[9] : null);
@@ -1624,7 +1643,8 @@
     if (name === "Ga direct naar de inhoud") return deep(d, ["nldd-skip-link", "a"]);
     if (name === "Richtlijnen") return deep(d, ["#sidebar-open", "button"]);
     if (name === "Bekijken") return deep(d, ["#content nldd-collection nldd-card nldd-container:nth-of-type(2) nldd-button", "a"]);
-    return null;
+    if (name === "Meer opties") return byText(d, "button", name);
+    return byText(d, "a", name);
   }
   var ring = null;
   function focusOn(fr, name) {
@@ -1695,9 +1715,15 @@
   cue("judge", M.judge.at, 9, [[0, null], [1.5, menuShot], [9, menuShot]],
     [[BOOK.judge.lines[0].after, function () { line("judge"); }]]
       .concat([[0.2, function () { tabsFor("before", M.judge.stops, judgeTimes.slice(0, M.judge.stops.length + 2), "b-243"); }]])).busyUntil = judgeTimes[judgeTimes.length - 1] + 1;
-  cue("check", M.check.at, 13, [[0, null], [1.5, menuShot], [13, menuShot]],
+  // W2: the same on P21 at 700 wide. Its numbers land on the worksheet as the menu opens, after the
+  // third Tab, and with the screenshot the checker took of where the focus landed.
+  var checkLast = checkTimes[checkTimes.length - 1];
+  cue("check", M.check.at, 14, [[0, null], [1.5, menuShot], [12.6, menuShot], [14, null]],
     [[BOOK.check.lines[0].after, function () { line("check"); }],
-      [0.2, function () { tabsFor("before", M.check.stops, checkTimes.slice(0, M.check.stops.length + 2), "v-243"); }]]).busyUntil = checkTimes[checkTimes.length - 1] + 1;
+      [0.2, function () { tabsFor("before", M.check.stops, checkTimes.slice(0, M.check.stops.length + 2), "v-243"); }],
+      [checkTimes[1], function () { obChip("v-243-0041"); obChip("v-243-0042"); }],
+      [checkLast + 0.05, function () { obChip("v-243-0043"); }],
+      [checkLast + 0.9, function () { obChip("v-243-0044"); obShot(finding, "v-243-0044", 0); }]]).busyUntil = checkLast + 2;
   // Actions of a hold are known only when the hold starts: the copy must be there.
   var scheduled = [];
   function tabsFor(which, stops, times, who) {
@@ -1705,9 +1731,170 @@
     if (!fr) return;
     tabs(fr, stops, times, who).forEach(function (a) { scheduled.push(a); });
   }
+  // Observation 3 of 2.4.3 as it grew. While measuring, each command of the checker that ends up under
+  // Bewijs leaves its number on a worksheet in the margin of the agents (W1 on P03, W2 on P21, W3 in the
+  // code). At 15:23:56 the checker writes the observation from them (W4); at 19:24 the report prints it
+  // in appendix A (W5). Which sentence goes with which numbers is the replay's own link, made by page and
+  // width, by kind of command or by an outcome; the run only says which numbers carry the observation.
+  var OB = M.observation, obStep = {};
+  OB.steps.forEach(function (s) { obStep[s.id] = s; });
+  function obCommand(id) { return D.commands.filter(function (c) { return c[8] === id; })[0]; }
+  var p03 = byN[obStep["v-243-0034"].n], p03Width = obStep["v-243-0034"].width, p03X = (W - p03Width) / 2;
+  var W1 = obStep["v-243-0033"].at - 0.3, W3 = obStep["v-243-0047"].at - 0.1;
+  ["v-243-0033", "v-243-0034", "v-243-0035", "v-243-0036", "v-243-0037", "v-243-0038", "v-243-0047", "v-243-0048"].forEach(function (id) { owned[id] = true; });
+  // The worksheet: above the wall of the agents, a tray where the numbers land.
+  var obSheet = node("section", "pf-obs");
+  obSheet.setAttribute("aria-hidden", "true");
+  obSheet.appendChild(node("p", "pf-obs-head", "Meetnummers van de controleur van " + OB.criterion));
+  var obForm = node("dl", "pf-obs-form"), obField = {};
+  [["checked", "Onderzocht"], ["how", "Hoe"], ["observed", "Waargenomen"], ["evidence", "Bewijs"]].forEach(function (f) {
+    var row = node("div", "pf-obs-row pf-obs-" + f[0]);
+    row.appendChild(node("dt", null, f[1]));
+    obField[f[0]] = row.appendChild(node("dd"));
+    obForm.appendChild(row);
+  });
+  obSheet.appendChild(obForm);
+  var obMachine = obSheet.appendChild(node("p", "pf-obs-machine"));
+  var obTray = obSheet.appendChild(node("ol", "pf-obs-tray"));
+  el.right.parentNode.insertBefore(obSheet, el.right);
+  // A number on the worksheet. What the checker did that is not under Bewijs lands too, grey and without number.
+  var obChips = {};
+  function obChip(id) {
+    var s = obStep[id];
+    var c = node("li", "pf-obs-chip" + (s.inEvidence ? "" : " pf-obs-aside"), s.inEvidence ? id : s.cmd === "focus" ? "focus" : s.arg === "ArrowDown" ? "pijl omlaag" : s.cmd);
+    obChips[id] = c;
+    obTray.appendChild(c);
+    obSheet.classList.add("pf-on");
+    // Only when played: a jump puts the numbers in place without anything falling.
+    if (landingTo === null) c.classList.add("pf-drop");
+    return c;
+  }
+  // The tile of one of the checker's commands, and its number on the worksheet.
+  function obDo(id) {
+    var c = obCommand(id), spec = agentTile(c);
+    var st = obStep[id];
+    if (st.inEvidence) spec.cls = (spec.cls ? spec.cls + " " : "") + "pf-hi";
+    // A Tab after which the focus is outside the page is the defect itself.
+    if (st.stops && st.stops[st.stops.length - 1] === null) { spec.cls = "pf-bad"; spec.say = c[1] + ", Tab: " + st.saidNl; }
+    tile("R", spec);
+    obChip(id);
+  }
+  // The picture the checker took, laid over the copy it was taken of.
+  var obShots = {};
+  function obShot(e, id, x) {
+    var s = obStep[id], fig = node("figure", "pf-obs-shot");
+    var img = node("img");
+    img.alt = "";
+    img.src = s.picture;
+    img.width = s.size[0];
+    img.height = s.size[1];
+    fig.appendChild(img);
+    fig.appendChild(node("figcaption", null, "Schermafbeelding " + id));
+    fig.style.left = x + "px";
+    e.box.insertBefore(fig, e.wide);
+    obShots[id] = fig;
+    if (landingTo === null) fig.classList.add("pf-drop");
+    return fig;
+  }
+  function p03Shot() { return on(p03, [p03X, 0, p03Width, 640]); }
+
+  // W1: P03 at 1008 wide. The checker focuses Meer opties, opens it, presses arrow down, then Tab, and the
+  // focus leaves the page; three more and it is on Home at the top. Then a screenshot.
+  var p03Tabs = obStep["v-243-0037"].stops;
+  // The steps fall on the words of the line: the camera is on P03 when the voice says it, the menu opens
+  // on "Menu open, één keer Tab", the focus leaves on "van de pagina af".
+  var w1Hold = cue("w1", W1, 12.8, [[0, null], [2.5, p03Shot], [11.6, p03Shot], [12.8, null]], [
+    [0.1, function () { line("w1"); }],
+    [5.1, function () { obDo("v-243-0033"); focusOn(p03.frames.ev, "Meer opties"); }],
+    [8.5, function () { obDo("v-243-0034"); var fr = p03.frames.ev; menu(fr); focusOn(fr, "Over NeRDS"); }],
+    [9.3, function () { obDo("v-243-0035"); }],
+    [10.4, function () { obDo("v-243-0036"); focusOn(p03.frames.ev, null); }],
+    [10.9, function () { focusOn(p03.frames.ev, p03Tabs[0]); }],
+    [11.3, function () { focusOn(p03.frames.ev, p03Tabs[1]); }],
+    [11.7, function () { obDo("v-243-0037"); focusOn(p03.frames.ev, p03Tabs[2]); }],
+    [12.2, function () { obDo("v-243-0038"); obShot(p03, "v-243-0038", p03X); }]
+  ]);
+  w1Hold.busyUntil = 12.6;
+
+  // W3: the order in the code, from 0048, on its own screenshot of the whole page next to the copy: the
+  // last stops are the footer at the bottom, the stops after them are the menu at the top.
+  var ORDER_K = 0.8, orderX = 720, obStrip = null;
+  // The camera starts at the footer, at the bottom of the page, and follows the order up to the menu at the top.
+  function stripAt(y) { return function () { return on(finding, [orderX - 40, y * ORDER_K - 210, 640, 420]); }; }
+  var orderUp = OB.order.jumps[0], orderFrom = OB.order.stops.filter(function (st) { return st.i === orderUp.from; })[0], orderTo = OB.order.stops.filter(function (st) { return st.i === orderUp.to; })[0];
+  function orderStrip() {
+    var o = OB.order, s = obStep[o.id], NS = "http://www.w3.org/2000/svg";
+    var box = node("div", "pf-obs-strip");
+    box.style.left = orderX + "px";
+    box.style.width = s.size[0] * ORDER_K + "px";
+    box.style.height = s.size[1] * ORDER_K + "px";
+    var img = node("img");
+    img.alt = "";
+    img.src = s.picture;
+    img.width = s.size[0] * ORDER_K;
+    img.height = s.size[1] * ORDER_K;
+    box.appendChild(img);
+    var svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 " + s.size[0] + " " + s.size[1]);
+    svg.setAttribute("width", s.size[0] * ORDER_K);
+    svg.setAttribute("height", s.size[1] * ORDER_K);
+    function add(tag, attrs, text) {
+      var n = document.createElementNS(NS, tag);
+      Object.keys(attrs).forEach(function (k) { n.setAttribute(k, attrs[k]); });
+      if (text != null) n.textContent = text;
+      svg.appendChild(n);
+      return n;
+    }
+    var mid = o.stops.map(function (st) { return [st.x + st.w / 2, st.y + st.h / 2]; });
+    o.stops.forEach(function (st, i) {
+      if (i) {
+        var up = o.jumps.some(function (j) { return j.from === o.stops[i - 1].i && j.to === st.i; });
+        var ln = add("line", { x1: mid[i - 1][0], y1: mid[i - 1][1], x2: mid[i][0], y2: mid[i][1], class: up ? "pf-obs-up" : "pf-obs-seq" });
+        if (up) { box.upLine = ln; box.upLength = Math.hypot(mid[i][0] - mid[i - 1][0], mid[i][1] - mid[i - 1][1]); }
+      }
+    });
+    o.stops.forEach(function (st) {
+      add("rect", { x: st.x - 4, y: st.y - 4, width: st.w + 8, height: st.h + 8, class: "pf-obs-stop pf-obs-" + st.where });
+    });
+    // The order number of each stop, and once per group where it is: the footer, the menu.
+    // Stacked stops (the menu) carry their number on the left, stops in a row above.
+    o.stops.forEach(function (st, i) {
+      var left = st.where === "menu";
+      add("text", { x: left ? st.x - 14 : mid[i][0], y: left ? (st.h > 40 ? st.y - 8 : mid[i][1]) : st.y - 14, class: "pf-obs-numtext pf-obs-" + st.where + (left ? " pf-obs-left" : "") }, String(st.i));
+    });
+    var groups = {};
+    o.stops.forEach(function (st) {
+      var g = groups[st.where] = groups[st.where] || { from: st.i, to: st.i, top: st.y, bottom: st.y + st.h };
+      g.to = st.i;
+      g.top = Math.min(g.top, st.y);
+      g.bottom = Math.max(g.bottom, st.y + st.h);
+    });
+    // The menu is named above it, at the top of the page; the footer below it, at the bottom.
+    var WHERE = { voet: "de voet", menu: "het menu" };
+    Object.keys(groups).forEach(function (k) {
+      var g = groups[k];
+      if (WHERE[k]) add("text", { x: s.size[0] / 2, y: k === "menu" ? g.top - 60 : g.bottom + 70, class: "pf-obs-where" }, g.from + " tot " + g.to + ": " + WHERE[k]);
+    });
+    box.appendChild(svg);
+    finding.box.insertBefore(box, finding.wide);
+    if (landingTo === null) box.classList.add("pf-drop");
+    return box;
+  }
+  // The jump up is drawn as the camera follows it, on the time of the moment: a jump in time draws it whole.
+  var UP_FROM = 2.6, UP_TO = 4.4;
+  cue("w3", W3, 7, [[0, null], [1.4, stripAt(orderFrom.y)], [UP_FROM, stripAt(orderFrom.y)], [UP_TO, stripAt(orderTo.y)], [5.9, stripAt(orderTo.y)], [7, null]], [
+    [0.1, function () { line("w3"); }],
+    [0.4, function () { obDo("v-243-0047"); }],
+    [1.4, function () { obDo("v-243-0048"); obStrip = orderStrip(); }]
+  ], function (h) {
+    if (!obStrip || !obStrip.upLine) return;
+    var f = ease((h - UP_FROM) / (UP_TO - UP_FROM));
+    obStrip.upLine.style.strokeDasharray = obStrip.upLength;
+    obStrip.upLine.style.strokeDashoffset = (obStrip.upLength * (1 - f)).toFixed(1);
+  }).busyUntil = UP_TO + 1;
+
   // The finding, and the measurements that carry it: the camera goes from one to the next.
   var evidence = M.finding.evidence.map(function (id) { return D.commands.filter(function (c) { return c[8] === id; })[0]; }).filter(Boolean);
-  var jumps = [[0, null]];
   // Evidence measured at another width is shown on a live copy at that width, not on the 1280 screenshot.
   var narrowed = {};
   evidence.forEach(function (c) {
@@ -1715,7 +1902,7 @@
     if (e === finding || !c[5] || c[5] === W || narrowed[e.n]) return;
     narrowed[e.n] = c[5];
     at(M.finding.at - 1200, function () { live(e, "ev", { width: c[5], x: (W - c[5]) / 2, scheme: c[10] ? "dark" : "light" }); });
-    at(M.finding.at, function () {
+    at(e === p03 ? W1 - 20 : M.finding.at, function () {
       e.box.classList.add("pf-special");
       e.box.style.setProperty("--pf-copy-x", (W - c[5]) / 2 + "px");
       // Marks measured at 1280 would sit wrong on the narrower copy.
@@ -1725,6 +1912,8 @@
     });
     at(M.finding.at + 60, function () {
       drop(e, "ev");
+      Object.keys(obShots).forEach(function (id) { obShots[id].remove(); });
+      if (obStrip) obStrip.remove();
       e.box.classList.remove("pf-special");
       e.box.style.removeProperty("--pf-copy-x");
       [e.wide, e.narrowMarks].forEach(function (layer) { while (layer.firstChild) layer.removeChild(layer.firstChild); });
@@ -1732,30 +1921,86 @@
       setMode(e, "licht");
     });
   });
-  evidence.forEach(function (c, i) {
-    var e = byN[c[4]];
-    var s = e === finding ? menuShot : narrowed[e.n] ? function () { return on(e, [(W - narrowed[e.n]) / 2, 0, narrowed[e.n], 640]); } : function () { return c[9] && c[5] === W ? on(e, c[9]) : ride(e, 0); };
-    jumps.push([0.8 + i * 1.3, s]);
-    jumps.push([0.8 + i * 1.3 + 0.9, s]);
+  // W4: at 15:23:56 the checker writes the observation, field by field, from what is on the worksheet.
+  // Each field lights the numbers it comes from, and for each sentence the camera goes to what was seen.
+  // Everything here follows the time of the moment, so a jump lands on the same worksheet as playing.
+  var obsText = OB.observed.map(function (o) { return o.text; }).join(" ");
+  // Where each sentence starts in the text of the field, and when it is typed.
+  var sentAt = [], pos = 0;
+  OB.observed.forEach(function (o, i) { sentAt.push({ from: pos, to: pos + o.text.length, t0: FORM.observed[0] + i * SENT, t1: FORM.observed[0] + i * SENT + SENT * 0.7 }); pos += o.text.length + 1; });
+  // When a number goes under Bewijs: as the first sentence that names it is written. In this observation
+  // that keeps the order of final.json; a number no sentence names goes at the end.
+  var evidenceAt = {};
+  OB.evidence.forEach(function (id) {
+    var i = OB.observed.map(function (o) { return o.ids.indexOf(id) >= 0; }).indexOf(true);
+    evidenceAt[id] = Math.max(FORM.bewijs, i >= 0 ? sentAt[i].t0 + 0.6 : FORM.observed[1]);
   });
-  jumps.push([1.3 * evidence.length + 2, overview]);
-  cue("finding", M.finding.at, 1.3 * evidence.length + 2, jumps, [[BOOK.finding.lines[0].after, function () { line("finding"); }]].concat(evidence.map(function (c, i) {
-    return [0.8 + i * 1.3, function () {
-      var spec = agentTile(c);
-      spec.cls = "pf-hi";
-      spec.say = "Draagt de bevinding: " + spec.say;
-      tile("R", spec);
-      var e = byN[c[4]];
-      if (!e) return;
-      var fr = narrowed[e.n] && e.frames.ev;
-      // On the other page the checker's keys are pressed again in the copy at that width: the menu opens,
-      // the focus is on its first item, one Tab leaves the page, three more land on Home at the top.
-      if (fr && c[2] === "key") { menu(fr); focusOn(fr, "Over NeRDS"); line("finding", 1); return; }
-      if (fr && c[2] === "tab") { focusOn(fr, c[3] === "1" ? null : "Home"); return; }
-      if (fr) return;
-      blink(e, c[9] && c[5] === W ? c[9] : null, 1.2);
-    }];
-  })));
+  var howParts = OB.how.parts.map(function (part) { var k = OB.how.text.indexOf(part.text); return { from: k, to: k + part.text.length, ids: part.ids, by: part.by }; });
+  var obNote = node("p", "pf-obs-note");
+  obSheet.insertBefore(obNote, obTray);
+  var formShown = {};
+  function typeField(key, text, t0, t1, h) {
+    var n = h <= t0 ? 0 : h >= t1 ? text.length : Math.round(text.length * (h - t0) / (t1 - t0));
+    if (formShown[key] !== n) { formShown[key] = n; obField[key].textContent = text.slice(0, n); }
+    return n;
+  }
+  // A number moves from the tray to Bewijs; played, it slides there from where it was.
+  function toEvidence(id) {
+    var c = obChips[id];
+    if (!c || c.parentElement === obField.evidence) return;
+    var from = landingTo === null && !reduced ? c.getBoundingClientRect() : null;
+    obField.evidence.appendChild(c);
+    if (!from) return;
+    var to = c.getBoundingClientRect();
+    c.style.transition = "none";
+    c.style.transform = "translate(" + (from.left - to.left) + "px," + (from.top - to.top) + "px)";
+    c.getBoundingClientRect();
+    c.style.transition = "transform 0.45s ease-out";
+    c.style.transform = "";
+  }
+  function writeObservation(h) {
+    obSheet.classList.toggle("pf-writing", h > 0);
+    var lit = {}, note = "";
+    typeField("checked", OB.checked, FORM.checked[0], FORM.checked[1], h);
+    if (h > FORM.checked[0] && h < FORM.checked[1] + 0.2) OB.evidence.forEach(function (id) { lit[id] = "pf-faint"; });
+    var nHow = typeField("how", OB.how.text, FORM.how[0], FORM.how[1], h);
+    if (h > FORM.how[0] && h < FORM.how[1] + 0.2) howParts.forEach(function (part) {
+      if (nHow > part.from && nHow <= part.to + 12) { part.ids.forEach(function (id) { lit[id] = "pf-lit"; }); note = part.by; }
+    });
+    var nObs = 0;
+    sentAt.forEach(function (sa) { if (h > sa.t0) nObs = sa.from + Math.round(Math.min(1, (h - sa.t0) / (sa.t1 - sa.t0)) * (sa.to - sa.from)); });
+    if (formShown.observed !== nObs) { formShown.observed = nObs; obField.observed.textContent = obsText.slice(0, nObs); }
+    var now = sentence(h);
+    if (now >= 0) { OB.observed[now].ids.forEach(function (id) { lit[id] = "pf-lit"; }); note = OB.observed[now].by; }
+    OB.evidence.forEach(function (id) { if (h >= evidenceAt[id]) toEvidence(id); });
+    Object.keys(obChips).forEach(function (id) {
+      var c = obChips[id];
+      c.classList.toggle("pf-lit", lit[id] === "pf-lit");
+      c.classList.toggle("pf-faint", lit[id] === "pf-faint");
+    });
+    var noteText = note ? "Koppeling van de afspeler: " + note : "";
+    if (obNote.textContent !== noteText) obNote.textContent = noteText;
+    var done = h >= FORM.machine;
+    obMachine.textContent = "verdicts/" + OB.criterion + "/final.json, " + clock(OB.written) + ', "ruling": "' + OB.ruling + '", "finding": "' + OB.findingKey + '"';
+    obSheet.classList.toggle("pf-written", done);
+  }
+  // The sentence being written, while it is typed and a moment after.
+  function sentence(h) {
+    for (var i = sentAt.length - 1; i >= 0; i--) if (h > sentAt[i].t0) return h < sentAt[i].t0 + SENT ? i : -1;
+    return -1;
+  }
+  // For each sentence the camera goes to what it says: P21 with 0044, P03 with 0038, the order, and P21 again.
+  var sentShots = [menuShot, p03Shot, stripAt(orderTo.y), menuShot];
+  var formPath = [[0, null], [1.4, menuShot], [FORM.observed[0] - 0.2, menuShot]];
+  sentAt.forEach(function (sa, i) { formPath.push([sa.t0 + 0.6, sentShots[i]], [sa.t0 + SENT - 0.3, sentShots[i]]); });
+  formPath.push([FORM.end - 0.6, null], [FORM.end, null]);
+  var formHold = cue("finding", M.finding.at, FORM.end, formPath, [
+    [BOOK.finding.lines[0].after, function () { line("finding"); }],
+    [BOOK.finding.lines[1].after, function () { line("finding", 1); }]
+  ], writeObservation);
+  formHold.busyUntil = FORM.machine + 0.6;
+  // Afterwards the worksheet stands aside, small: the numbers under Bewijs and the line in final.json.
+  at(M.finding.at + 1, function () { obSheet.classList.add("pf-aside"); });
 
 
   // 8c. More moments: one finding at a time, and the mechanical work in between, each once close up.
@@ -1811,6 +2056,8 @@
   }
   var MORE = [];
   function more(id, name, x) { MORE.push({ name: name, t: x, moment: id, small: true }); }
+  more("w1", "2.4.3 op " + pn(p03.n), W1);
+  more("finding", "Waarneming van 2.4.3", M.finding.at);
 
   // The recipe the script plays back: the moment the window is open and the text is in it.
   // Recorded and played back side by side: the agent's commands on the right, the script's steps on
@@ -2344,6 +2591,8 @@
       d.documentElement.setAttribute("data-scheme", "light");
       d.addEventListener("click", function (ev) { ev.preventDefault(); }, true);
       report.ready = true;
+      // The report loads after a jump: it is put where the moments before now left it, once its parts have laid out.
+      [0, 200, 600].forEach(function (ms) { setTimeout(settleReport, ms); });
     };
     part("sheets").appendChild(frame);
     copyInto(frame, REPORT + "index.html");
@@ -2376,7 +2625,10 @@
     var title = d.querySelector('nldd-card nldd-title[text="' + SENTENCE + '"]');
     var sentence = title ? title.closest("nldd-card") : textIn(d, d.getElementById("sc-2.4.3"), SENTENCE);
     var signature = textIn(d, null, "Afgetekend door");
-    return { end: d.documentElement.scrollHeight - d.defaultView.innerHeight, sentence: topOf(d, sentence), sentenceNode: sentence, signature: topOf(d, signature), signatureNode: signature };
+    // The observation of 2.4.3 in annex A: the item of the list that holds its sentence of what was seen.
+    var seen = textIn(d, d.getElementById(M.observation.anchor), M.observation.observed[0].text);
+    var obsLi = seen && seen.closest("li") && seen.closest("li").parentElement.closest("li");
+    return { obsLi: obsLi, observation: topOf(d, obsLi), end: d.documentElement.scrollHeight - d.defaultView.innerHeight, sentence: topOf(d, sentence), sentenceNode: sentence, signature: topOf(d, signature), signatureNode: signature };
   }
   at(M.report - 3000, openReport);
 
@@ -2450,25 +2702,119 @@
   }
 
   // Act two, the document. The report is written: a sheet on the desk, read to the sentence of 2.4.3.
-  cue("report", M.report, 16, [[0, null], [1.5, aside], [16, aside]], [
+  // W5: then on to annex A, where the worksheet of 15:23:56 slides over the third observation and dissolves
+  // into it: the text in the report is the same text, and the line from final.json becomes its label.
+  var W5 = { scroll: [10.5, 12.5], over: [12.5, 13.5], label: 14, dissolve: [15.6, 16.8], end: 18 };
+  var overlay = null;
+  // The annexes are a second tab of the report. They are shown under the report itself, so the page
+  // scrolls on to them instead of switching: what is on screen stays where it is.
+  function openAnnex() {
+    var d = reportDoc(), li = spots && spots.obsLi;
+    if (!d || !li) return;
+    var panel = li.closest("[role=tabpanel]");
+    if (panel && panel.hidden) panel.hidden = false;
+    // The components in the annex lay themselves out after it is shown: measured again each time.
+    // Its top just under the edge, so the subtitle leaves the numbers under Bewijs free.
+    spots.observation = topOf(d, li) + 140 - 16;
+  }
+  // Where the report stands at the current time, when it was not there yet as its moments passed.
+  function settleReport() {
+    if (t <= M.report + 0.001 || (holding && holding.id === "report")) return;
+    spots = spots || measureReport();
+    if (!spots) return;
+    highlight(spots.sentenceNode);
+    if (t < M.signed) { openAnnex(); highlight(spots.obsLi); scrollReport(spots.observation); }
+    else { closeAnnex(); scrollReport(spots.signature); highlight(spots.signatureNode); }
+  }
+  // From the signature on, the report is a report again: the annexes go back behind their tab.
+  function closeAnnex() {
+    var li = spots && spots.obsLi, panel = li && li.closest("[role=tabpanel]");
+    if (panel && !panel.hidden) panel.hidden = true;
+  }
+  // The worksheet over the item is a copy of that item, so its text falls on the same lines. Only the
+  // first line differs: the line from final.json, and the numbers under Bewijs are drawn as on the worksheet.
+  function buildOverlay(d, li) {
+    var o = li.cloneNode(true);
+    o.removeAttribute("id");
+    Array.prototype.forEach.call(o.querySelectorAll("[id]"), function (n) { n.removeAttribute("id"); });
+    o.setAttribute("aria-hidden", "true");
+    // Out of the flow, and not counted: the items after it keep their numbers.
+    o.style.cssText = "position:absolute;z-index:10;pointer-events:none;list-style:none;counter-increment:none;box-sizing:border-box;margin:0;" +
+      "background:#fff;outline:2px solid #154273;outline-offset:8px;box-shadow:0 0 0 8px #fff,0 8px 28px 8px rgb(0 0 0 / 0.25);";
+    var sub = o.querySelector("ul");
+    while (o.firstChild && o.firstChild !== sub) o.removeChild(o.firstChild);
+    var head = d.createElement("span");
+    head.style.cssText = "display:inline-block;max-width:100%;white-space:nowrap;overflow:hidden;vertical-align:bottom;";
+    o.insertBefore(head, sub);
+    Array.prototype.forEach.call(o.querySelectorAll("code"), function (c) { c.style.boxShadow = "0 0 0 1.5px #154273"; });
+    li.parentElement.appendChild(o);
+    return { box: o, head: head, li: li, label: null, fit: false };
+  }
+  function placeOverlay(h) {
+    var d = reportDoc(), li = spots && spots.obsLi;
+    if (!d || !li) return;
+    var shown = h < W5.over[0] ? 0 : h < W5.dissolve[0] ? ease((h - W5.over[0]) / (W5.over[1] - W5.over[0])) : 1 - ease((h - W5.dissolve[0]) / (W5.dissolve[1] - W5.dissolve[0]));
+    if (overlay) overlay.box.style.display = shown > 0 ? "" : "none";
+    if (!shown) return;
+    // Built once the annex is open and laid out, at the width of the item.
+    if (!overlay || overlay.li !== li) overlay = buildOverlay(d, li);
+    var o = overlay.box;
+    o.style.width = li.getBoundingClientRect().width + "px";
+    var label = h >= W5.label;
+    if (overlay.label !== label) {
+      overlay.label = label;
+      var head = overlay.head;
+      head.textContent = "";
+      head.style.fontFamily = label ? "" : "var(--primitives-font-family-monospace, monospace)";
+      head.style.fontSize = "";
+      if (label) {
+        var strong = d.createElement("strong");
+        strong.textContent = "Uitkomst: " + M.observation.labelNl;
+        head.appendChild(strong);
+        head.appendChild(d.createTextNode(", zie bevinding " + M.observation.findingId));
+      } else {
+        head.textContent = "verdicts/" + M.observation.criterion + "/final.json, " + clock(M.observation.written) + ', "ruling": "' + M.observation.ruling + '", "finding": "' + M.observation.findingKey + '"';
+        // On one line, like the label it becomes: smaller where the column is narrow.
+        if (head.scrollWidth > head.clientWidth) head.style.fontSize = (0.95 * head.clientWidth / head.scrollWidth) + "em";
+      }
+    }
+    // Put it where the item is: measured without the slide, then moved by the difference.
+    o.style.transform = "";
+    var r = li.getBoundingClientRect(), q = o.getBoundingClientRect();
+    o.style.left = (parseFloat(o.style.left) || 0) + r.left - q.left + "px";
+    o.style.top = (parseFloat(o.style.top) || 0) + r.top - q.top + "px";
+    o.style.opacity = shown.toFixed(3);
+    var slide = h < W5.over[1] ? (1 - ease((h - W5.over[0]) / (W5.over[1] - W5.over[0]))) * 160 : 0;
+    o.style.transform = slide ? "translateX(" + slide.toFixed(1) + "px)" : "";
+  }
+  cue("report", M.report, W5.end, [[0, null], [1.5, aside], [W5.end, aside]], [
     [0.1, function () { act("doc"); show("report"); current("report"); spots = measureReport(); }],
     [BOOK.report.lines[0].after, function () { line("report"); }],
     [7, function () { spots = spots || measureReport(); if (spots) highlight(spots.sentenceNode); }],
-    [BOOK.report.lines[1].after, function () { line("report", 1); }]
+    [BOOK.report.lines[1].after, function () { line("report", 1); }],
+    [BOOK.report.lines[2].after, function () { line("report", 2); }],
+    [W5.scroll[0], function () { spots = spots || measureReport(); openAnnex(); }],
+    [W5.dissolve[0], function () { spots = spots || measureReport(); if (spots) highlight(spots.obsLi); }],
+    [W5.dissolve[1], function () { if (overlay) { overlay.box.remove(); overlay = null; } }]
   ], function (h) {
     if (!spots) spots = measureReport();
     if (!spots) return;
     if (h < 5) scrollReport(ease((h - 0.6) / 4.4) * spots.end);
     else if (h < 7) scrollReport(spots.end + (spots.sentence - spots.end) * ease((h - 5) / 2));
-    else scrollReport(spots.sentence);
-  });
+    else if (h < W5.scroll[0]) scrollReport(spots.sentence);
+    else { openAnnex(); scrollReport(spots.sentence + (spots.observation - spots.sentence) * ease((h - W5.scroll[0]) / (W5.scroll[1] - W5.scroll[0]))); }
+    if (h < W5.dissolve[1]) placeOverlay(h);
+    // Also when the report came in only during the moment.
+    if (h >= 7) highlight(spots.sentenceNode);
+    if (h >= W5.dissolve[0]) highlight(spots.obsLi);
+  }).busyUntil = W5.dissolve[1] + 0.5;
   key(M.report + 1, aside);
   // The signature: a person, by function, and the seal that is set on the signed report.
   var seal = desk.querySelector("[data-pf=seal]");
   cue("sign", M.signed, 12, [[0, null], [12, aside]], [
     [0.1, function () {
       act("doc"); show("sign"); current("sign"); deskDoc.classList.add("pf-signing"); set(seal, "");
-      spots = spots || measureReport(); if (spots) { scrollReport(spots.signature); highlight(spots.signatureNode); }
+      spots = spots || measureReport(); closeAnnex(); if (spots) { scrollReport(spots.signature); highlight(spots.signatureNode); }
     }],
     [BOOK.sign.lines[0].after, function () { line("sign"); }],
     [BOOK.sign.lines[1].after, function () { line("sign", 1); }],
@@ -2532,7 +2878,7 @@
   keys.sort(function (a, b) { return a[0] - b[0]; });
   // Lines only in the holds where the line is the moment: the close-up of a contrast, the Tabs of 2.4.3,
   // the measurements that carry the finding, and the Tabs after the report.
-  var lineMoments = [zoomAt, M.judge.at, M.check.at, M.finding.at, M.recheck.at];
+  var lineMoments = [zoomAt, M.judge.at, W1, M.check.at, W3, M.finding.at, M.recheck.at];
   holds.forEach(function (h) { h.lines = h.lines || lineMoments.some(function (x) { return Math.abs(h.t - x) < 0.01; }); });
   holds.sort(function (a, b) { return a.t - b.t; });
 
@@ -2734,8 +3080,13 @@
   // is silent, so the next line or the end of the moment comes soon. Never faster than one step per BEAT.
   function squeeze(h, dt) {
     if (!voice.active() || played < voiceEnd || !h.id) return 1;
-    var b = BOOK[h.id], next = h.d, target = GAP, steps = 0;
-    b.lines.forEach(function (l) { if (l.file && l.after > held + 1e-6 && l.after < next) { next = l.after; target = QUIET; } });
+    var b = BOOK[h.id], next = h.d, target = GAP, steps = 0, reads = false;
+    // A line not recorded yet keeps its reading time with the voice on, and the picture does not hurry to it.
+    b.lines.forEach(function (l) {
+      if (!l.file && held >= l.after - 1e-6 && held < l.after + reading(l.text)) reads = true;
+      if (l.after > held + 1e-6 && l.after < next) { next = l.after; target = QUIET; }
+    });
+    if (reads) return 1;
     (h.voiceAt || []).forEach(function (x) { if (x > held + 1e-6 && x < next) { next = x; target = QUIET; } });
     if (next - held < 1e-6) return 1;
     var beats = h.beats || h.actions.map(function (a) { return a[0]; }).concat(h.path.map(function (k) { return k[0]; }));
@@ -2886,7 +3237,7 @@
         modes: pages.map(function (e) { return e.mode + "/" + e.tag.textContent + "/" + e.box.className.replace(" pf-busy", "").replace(" pf-out", ""); }).join("|"),
         frames: pages.map(function (e) { return Object.keys(e.frames).sort().join(","); }).join("|"),
         cam: { x: +cam.x.toFixed(2), y: +cam.y.toFixed(2), s: +cam.s.toFixed(5) },
-        left: wall(el.left), right: wall(el.right), desk: desk.className + "/" + (desk.getAttribute("data-act") || "") + "/" +
+        left: wall(el.left), right: wall(el.right), sheet: obSheet.className + "/" + [obTray, obField.evidence].map(function (list) { return Array.prototype.map.call(list.children, function (c) { return c.textContent + (c.className.indexOf("pf-lit") >= 0 ? "*" : ""); }).join(","); }).join("/") + "/" + obField.observed.textContent.length, desk: desk.className + "/" + (desk.getAttribute("data-act") || "") + "/" +
           Object.keys(cardsBy).filter(function (k) { return cardsBy[k].className.indexOf("pf-current") >= 0; }).join(",")
       };
     },
