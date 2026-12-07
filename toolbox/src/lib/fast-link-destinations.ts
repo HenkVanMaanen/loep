@@ -1,3 +1,4 @@
+import { textDecoder } from "./text-decoder.ts";
 import { DomUtils, parseDocument } from "htmlparser2";
 import type { Page } from "playwright";
 import { runBlockade } from "../session/blockade.ts";
@@ -106,7 +107,7 @@ export function linkPurposeContexts(page: Page) {
 async function headingOf(response: Response) {
   const reader = response.body?.getReader();
   if (!reader) return { title: "", heading: "" };
-  const decoder = new TextDecoder();
+  const decoder = textDecoder();
   let html = "";
   try {
     while (html.length < 65_536) {

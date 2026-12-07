@@ -1,8 +1,7 @@
-import { tmpdir } from "node:os";
 import type { Covered } from "../src/session/recipe.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
@@ -1080,7 +1079,7 @@ test("the Tab walk names an element that throws focus away and goes on behind it
 
 test("the Tab walk does not attribute native modal focus isolation to a background link", async () => {
   const browser = await launchBrowser();
-  const dir = mkdtempSync(join(tmpdir(), "loep-modal-walk-"));
+  const dir = tempDir("loep-modal-walk-");
   try {
     const context = await newContext(browser);
     await context.addInitScript({ path: INPAGE_PATH });

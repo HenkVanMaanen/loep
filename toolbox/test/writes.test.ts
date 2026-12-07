@@ -338,7 +338,7 @@ test("without the setting a refused submission leaves the page, so invalid input
   await page.context().close();
 });
 
-test("a form with only a submit button is tried once and still follows the write permission", async () => {
+test("a transaction form with only a submit button is read without sending it", async () => {
   for (const writes of [false, true]) {
     reset();
     const url = `${site.origin}/form.html`;
@@ -349,9 +349,9 @@ test("a form with only a submit button is tried once and still follows the write
       const [form] = await probeForms(page, { label: "P1", url, outDir: run, openedVia: null, socketMessagesBlocked: () => 0, writes });
       assert.deepEqual(form?.preceding, ["Een aanvraag intrekken", "Daarna kunt u de aanvraag niet terugzetten."]);
       assert.equal(form?.fields.length, 0);
-      assert.equal(form?.attempts.length, 1);
-      assert.equal(form?.attempts[0]?.requestBlocked, !writes);
-      assert.equal(writesReceived().filter((line) => line === "POST 127.0.0.1/submit").length, writes ? 1 : 0);
+      assert.deepEqual(form?.attempts, []);
+      assert.match(form?.notAttemptedNl ?? "", /zonder velden/);
+      assert.deepEqual(writesReceived(), []);
     } finally { await page.context().close(); }
   }
 });
@@ -364,7 +364,7 @@ test("a form revealed in a panel is tried independently of forms that were alrea
   try {
     await page.setContent(`<form action="/unrelated" method="post"><button>Verzenden</button></form>
       <button id="panel" aria-controls="details" aria-expanded="false" onclick="document.getElementById('details').hidden=false;this.setAttribute('aria-expanded','true')">Open formulier</button>
-      <section id="details" hidden><form id="te-proberen" action="/submit" method="post"><button>Verzenden</button></form></section>`);
+      <section id="details" hidden><form id="te-proberen" action="/submit" method="post"><label>Uw naam <input name="name"></label><button>Verzenden</button></form></section>`);
     const trigger = (await call<Described[]>(page, "triggers")).find(({ text }) => text === "Open formulier");
     assert.ok(trigger);
     const { dialog, forms } = await probeTrigger(page, trigger, { label: "P1", url, outDir: run, viewport: DESKTOP, socketMessagesBlocked: () => 0, seenSettings: new Set() });

@@ -160,6 +160,8 @@ type Input = "leeg verstuurd" | "ongeldige invoer" | typeof REGULAR_PATH | "geld
 const NAVIGATION_WAIT_MS = 10_000;
 const SHOT_NAMES: Record<Input, string> = { "leeg verstuurd": "leeg", "ongeldige invoer": "ongeldig", [REGULAR_PATH]: "gewoon", "geldige testwaarden": "geldig", "tekstvak geleegd": "tekstvak-leeg", "ongeldige zoekopdracht": "zoekopdracht-ongeldig", "getal boven maximum": "boven-maximum", "ongeldig webadres": "webadres-ongeldig" };
 
+const STEP_ENDED_NL = "de stap liep af op zijn tijdslimiet voordat de proef dit kon aflezen";
+
 const fieldTrialOf = (input: Input): input is FieldTrialInput => ["tekstvak geleegd", "ongeldige zoekopdracht", "getal boven maximum", "ongeldig webadres"].includes(input);
 
 /** Separate one field from the others in a recognised same-origin retrieval form. */
@@ -436,9 +438,14 @@ async function attemptSubmit(page: Page, input: Input, formIndex: number, state:
     }
   };
   const onResponse = (response: Response): void => {
-    // The "no content" with which the run refuses a navigation looks like an answer of the server, and is none (#860).
-    if (!real || !isWrite(response.request()) || wasRefused(response.request())) return;
-    sent.push({ method: response.request().method(), path: new URL(response.url()).pathname, status: response.status() });
+    const request = response.request();
+    // The guard's synthetic response does not say what the server would have answered.
+    if (wasRefused(request)) return;
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      documentStatus = response.status();
+      documentContentType = response.headers()["content-type"] ?? null;
+    }
+    if (real && isWrite(request)) sent.push({ method: request.method(), path: new URL(response.url()).pathname, status: response.status() });
   };
   const onNavigated = (frame: Frame): void => void (frame === page.mainFrame() && navigations++);
   // Only a request that could change something counts: leaving a page also cuts off whatever it was still fetching.
@@ -616,6 +623,7 @@ async function attemptSubmit(page: Page, input: Input, formIndex: number, state:
     ...(resultTableOrder ? { resultTableOrder } : {}),
     ...(resultFields ? { resultFields } : {}),
     invalidFields,
+    ...(styleChangedOnly.length ? { styleChangedOnly } : {}),
     ...(fieldAppearanceChanges.length > 0 ? { fieldAppearanceChanges } : {}),
     newVisibleMessages,
     liveRegionMessages,
@@ -847,7 +855,7 @@ export async function probeForms(page: Page, options: FormProbeOptions): Promise
     for (const input of inputs) {
       if (variants.includes(input) && !(await restore(page).then(() => true, () => false))) break;
       const checkResultKeyboard = (real || variants.length > 0) && !fieldTrialOf(input) && !state.attempts.some(({ resultKeyboard }) => resultKeyboard);
-      const attempt = await attemptSubmit(page, input, formIndex, state, real, watched, checkResultKeyboard, pristinePerForm[formIndex]!).catch((error: Error) => ({ threw: (error.message ?? String(error)).split("\n")[0]!, sentSomething, navigated: true }));
+      const attempt = await attemptSubmit(page, input, formIndex, state, real, watched, checkResultKeyboard, pristinePerForm[formIndex]!).catch((error: Error) => ({ threw: page.isClosed() ? STEP_ENDED_NL : (error.message ?? String(error)).split("\n")[0]!, sentSomething, navigated: true }));
       if (attempt === null) {
         if (variants.includes(input)) continue;
         break;

@@ -1,7 +1,7 @@
+import { tempDir } from "./temp-dir.ts";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseDocument } from "htmlparser2";
 import test from "node:test";
@@ -507,7 +507,7 @@ test("the hover probe captures an inline help bubble that stays open after Escap
 });
 
 test("the inline search captures result icons and restores the original query", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "loep-inline-search-test-"));
+  const dir = tempDir("loep-inline-search-test-");
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage();
@@ -769,7 +769,7 @@ test("native control evidence distinguishes a browser slider from a styled point
 });
 
 test("the keyboard walk records the control border at rest and at an actual Tab stop", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "loep-focus-border-test-"));
+  const dir = tempDir("loep-focus-border-test-");
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage();
@@ -821,7 +821,7 @@ test("the first and reverse Tab presses measure the browser's positive tabindex 
 });
 
 test("the reverse Tab check distinguishes full from partial coverage by a fixed header", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "loep-covered-reverse-tab-"));
+  const dir = tempDir("loep-covered-reverse-tab-");
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage();
@@ -861,7 +861,7 @@ test("the media probe decodes actual file tracks and subtitles and reuses the re
   const address = server.address();
   assert.ok(address && typeof address === "object");
   const host = `127.0.0.1:${address.port}`;
-  const dir = await mkdtemp(join(tmpdir(), "loep-fast-media-test-"));
+  const dir = tempDir("loep-fast-media-test-");
   try {
     const url = `http://${host}`;
     const scope = { hosts: [host], baseUrl: url, strict: true };
@@ -882,7 +882,7 @@ test("the media probe decodes actual file tracks and subtitles and reuses the re
 });
 
 test("contrast is read from the text after scrolling it away from a fixed chat button", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "loep-fast-contrast-test-"));
+  const dir = tempDir("loep-fast-contrast-test-");
   const fixture = await startFixture({ ports: { defect: 0, clean: 0, thirdParty: 0 }, logFile: join(dir, "access.jsonl") });
   const browser = await launchBrowser();
   try {
@@ -1017,7 +1017,7 @@ test("targeted review adds site evidence to an existing finding and keeps observ
 });
 
 test("the fast audit loads a caller-supplied assessment adapter and hashes its settings", async () => {
-  const tmp = await mkdtemp(join(tmpdir(), "loep-assessment-adapter-"));
+  const tmp = tempDir("loep-assessment-adapter-");
   try {
     const adapter = (revision: string) => `export default async ({ cwd }) => ({
       revision: ${JSON.stringify(revision)}, capabilities: { evidence: true },
@@ -1075,7 +1075,7 @@ test("generated link icons include background images and distinct styles after r
 });
 
 test("The assessment reads captured evidence relative to the run and rejects files outside it", async () => {
-  const tmp = await mkdtemp(join(tmpdir(), "loep-fast-evidence-"));
+  const tmp = tempDir("loep-fast-evidence-");
   try {
     const dir = join(tmp, "run");
     const pageDir = "pages/example";

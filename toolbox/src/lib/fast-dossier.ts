@@ -1,3 +1,4 @@
+import { textDecoder } from "./text-decoder.ts";
 import { Role } from "@siteimprove/alfa-aria";
 import { buildDossier } from "./dossier.ts";
 import { RENDERING } from "../browser/session.ts";
@@ -38,7 +39,7 @@ async function readExcerpt(path: string): Promise<string | null> {
   try {
     const bytes = Buffer.alloc(6_000);
     const { bytesRead } = await file.read(bytes);
-    const content = new TextDecoder().decode(bytes.subarray(0, bytesRead)).trim();
+    const content = textDecoder().decode(bytes.subarray(0, bytesRead)).trim();
     return content ? content + (bytesRead === bytes.length ? " […]" : "") : null;
   } finally {
     await file.close();

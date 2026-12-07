@@ -1,6 +1,5 @@
-import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -45,7 +44,7 @@ test("every command that writes a step gives its begin along", () => {
 });
 
 test("parallel passes retain all manifest steps and the browser version", async (t) => {
-  const run = mkdtempSync(join(tmpdir(), "timing-parallel-"));
+  const run = tempDir("timing-parallel-");
   t.after(async () => (await import("node:fs/promises")).rm(run, { recursive: true, force: true }));
   const startedAt = stepStart();
   const commands = ["collect", "documents", "fast-probes", "contrast", "states"];
