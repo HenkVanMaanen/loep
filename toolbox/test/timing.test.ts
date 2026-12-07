@@ -1,5 +1,6 @@
+import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -41,6 +42,18 @@ test("every command that writes a step gives its begin along", () => {
   }
   assert.ok(calls >= 13, "the reading of the commands finds the calls of writeManifest");
   assert.deepEqual(problems, []);
+});
+
+test("parallel passes retain all manifest steps and the browser version", async (t) => {
+  const run = mkdtempSync(join(tmpdir(), "timing-parallel-"));
+  t.after(async () => (await import("node:fs/promises")).rm(run, { recursive: true, force: true }));
+  const startedAt = stepStart();
+  const commands = ["collect", "documents", "fast-probes", "contrast", "states"];
+  await Promise.all(commands.map((command) => writeManifest(run, { command, startedAt }, command === "collect" ? "1" : null)));
+  const manifest = readManifest(run);
+  assert.deepEqual(manifest.steps.map(({ command }) => command), commands);
+  assert.ok(manifest.steps.every((entry) => entry.startedAt === startedAt));
+  assert.equal(manifest.browser.version, "1");
 });
 
 /** A session as the session process leaves it: session.json, and one record per command. */

@@ -1,7 +1,8 @@
+import { tmpdir } from "node:os";
 import type { Covered } from "../src/session/recipe.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
@@ -1071,6 +1072,29 @@ test("the Tab walk names an element that throws focus away and goes on behind it
     assert.equal(walk.outcome, "focus-lost-continued", "not completed: a keyboard user does not get past the second link");
     assert.deepEqual(walk.focusThrownAwayBy?.map((entry) => entry.where), ["#twee"]);
     assert.deepEqual(walk.stops.map((stop) => [stop.text, stop.reachedAfterFocusLoss ?? false]), [["Eerste", false], ["Derde", true]]);
+  } finally {
+    await browser.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the Tab walk does not attribute native modal focus isolation to a background link", async () => {
+  const browser = await launchBrowser();
+  const dir = mkdtempSync(join(tmpdir(), "loep-modal-walk-"));
+  try {
+    const context = await newContext(browser);
+    await context.addInitScript({ path: INPAGE_PATH });
+    const opened = await context.newPage();
+    await loadPage(opened, `${origin}/gooit.html`);
+    await opened.evaluate(() => {
+      const dialog = document.createElement("dialog");
+      dialog.innerHTML = '<button type="button">Sluiten</button>';
+      document.body.append(dialog);
+      dialog.showModal();
+    });
+    const walk = await tabWalk(opened, { focusDir: dir, focusPath: "focus", continueAfterFocusLoss: true });
+    assert.equal(walk.focusThrownAwayBy, undefined);
+    assert.equal(walk.outcome, "completed");
   } finally {
     await browser.close();
     rmSync(dir, { recursive: true, force: true });
